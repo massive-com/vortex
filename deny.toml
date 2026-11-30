@@ -15,10 +15,15 @@ feature-depth = 1
 ignore = [
     # Paste is no longer maintained because its essentially "finished".
     "RUSTSEC-2024-0436",
-    # quick-xml is a transitive dependency that we cannot upgrade ourselves
-    "RUSTSEC-2026-0195",
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0285"
+    # chrono, chrono-tz and humantime are unmaintained. They are transitive dependencies
+    # (arrow, object_store, datafusion) and no maintained replacement exists yet.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0542",
+    # parquet 56 (with thrift 0.17) is used only by vortex-bench to match spatialbench.
+    # No patched parquet 56 release exists. The other parquet versions in Cargo.lock are patched.
+    { id = "RUSTSEC-2026-0595", reason = "parquet 56 in benchmarks only" },
+    { id = "RUSTSEC-2026-0435", reason = "thrift 0.17 via parquet 56 in benchmarks only" },
 ]
 
 [licenses]
