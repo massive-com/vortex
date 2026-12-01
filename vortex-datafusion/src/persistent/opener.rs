@@ -673,6 +673,9 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::Fields;
     use arrow_schema::SchemaRef;
+    use datafusion::arrow::array::Decimal32Array;
+    use datafusion::arrow::array::Decimal64Array;
+    use datafusion::arrow::array::Decimal128Array;
     use datafusion::arrow::array::DictionaryArray;
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::array::RecordBatch;
@@ -1028,6 +1031,56 @@ mod tests {
 
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema().as_ref(), expected_schema.as_ref());
+        }
+
+        Ok(())
+    }
+
+    /// A Vortex decimal has no storage width. The scan must return the decimal type of the table
+    /// schema, also with projection pushdown.
+    #[tokio::test]
+    async fn test_open_returns_table_decimal_widths() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "decimals/file.vortex";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d32", DataType::Decimal32(9, 2), true),
+            Field::new("d64", DataType::Decimal64(18, 6), true),
+            Field::new("d128", DataType::Decimal128(18, 6), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    Decimal32Array::from(vec![Some(125), None, Some(-7)])
+                        .with_precision_and_scale(9, 2)?,
+                ),
+                Arc::new(
+                    Decimal64Array::from(vec![Some(1_500_000), Some(250), None])
+                        .with_precision_and_scale(18, 6)?,
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![None, Some(3), Some(4_000_000)])
+                        .with_precision_and_scale(18, 6)?,
+                ),
+            ],
+        )?;
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let table_schema = TableSchema::from(Arc::clone(&schema));
+
+        for projection_pushdown in [false, true] {
+            let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
+            opener.projection = ProjectionExprs::from_indices(&[0, 1, 2], &schema);
+            opener.projection_pushdown = projection_pushdown;
+
+            let file = PartitionedFile::new(file_path.to_string(), data_size);
+            let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+
+            assert_eq!(
+                batches,
+                vec![batch.clone()],
+                "projection_pushdown={projection_pushdown}"
+            );
         }
 
         Ok(())
