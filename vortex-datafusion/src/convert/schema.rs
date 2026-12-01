@@ -90,6 +90,22 @@ fn calculate_physical_field_type(
         // RunEndEncoded loses its encoding
         DataType::RunEndEncoded(..) => logical_type.clone(),
 
+        // A Vortex decimal has no storage width, so the default Arrow type is always
+        // Decimal128 or Decimal256. Keep the width of the table type when the precision and
+        // the scale are the same. Otherwise the schema adapter casts the column.
+        DataType::Decimal32(precision, scale)
+        | DataType::Decimal64(precision, scale)
+        | DataType::Decimal128(precision, scale)
+        | DataType::Decimal256(precision, scale)
+            if matches!(
+                dtype,
+                DType::Decimal(decimal, _)
+                    if decimal.precision() == *precision && decimal.scale() == *scale
+            ) =>
+        {
+            logical_type.clone()
+        }
+
         // For struct types, recursively check each field.
         DataType::Struct(logical_fields) => {
             // Walk through any extension layers to reach the underlying struct fields.
