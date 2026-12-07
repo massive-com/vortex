@@ -31,6 +31,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::prune::PrunedRows;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitLimit;
 use crate::scan::tasks::TaskContext;
@@ -136,17 +137,48 @@ impl<A: 'static + Send> RepeatedScan<A> {
         &self,
         row_range: Option<Range<u64>>,
     ) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<A>>>>> {
-        let selection_range: Option<Range<u64>> = match &self.selection {
-            Selection::IncludeByIndex(buf) if !buf.is_empty() => {
-                Some(buf[0]..buf[buf.len() - 1] + 1)
-            }
-            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => {
-                Some(roaring.min().vortex_expect("empty")..roaring.max().vortex_expect("empty") + 1)
-            }
-            _ => None,
+        self.execute_pruned(row_range, None)
+    }
+
+    /// Prunes the rows of the scan with the filter once, before the scan builds its split tasks.
+    ///
+    /// Pass the result and the same `row_range` to [`execute_pruned`](Self::execute_pruned).
+    /// Returns `None` if the scan has no filter or no rows.
+    ///
+    /// The pruning uses the current value of each dynamic expression in the filter. A dynamic
+    /// expression only narrows its result over time, so the pruned rows stay valid. The split
+    /// tasks prune again if a dynamic expression changes.
+    pub async fn prune(&self, row_range: Option<Range<u64>>) -> VortexResult<Option<PrunedRows>> {
+        let Some(filter) = self.filter.as_ref() else {
+            return Ok(None);
         };
-        let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
-        let row_range = intersect_ranges(row_range.as_ref(), selection_range);
+        let row_range = self
+            .scan_row_range(row_range)
+            .unwrap_or_else(|| 0..self.layout_reader.row_count());
+        if row_range.is_empty() {
+            return Ok(None);
+        }
+        PrunedRows::evaluate(self.layout_reader.as_ref(), row_range, filter)
+            .await
+            .map(Some)
+    }
+
+    /// Constructs a task per row split that `pruned` does not exclude.
+    ///
+    /// `pruned` comes from [`prune`](Self::prune) with the same `row_range`. A split without rows
+    /// that can match the filter gets no task. See [`ScanBuilder::build`] for the order in which
+    /// to poll the tasks.
+    ///
+    /// [`ScanBuilder::build`]: crate::scan::scan_builder::ScanBuilder::build
+    pub fn execute_pruned(
+        &self,
+        row_range: Option<Range<u64>>,
+        pruned: Option<&PrunedRows>,
+    ) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<A>>>>> {
+        if pruned.is_some_and(PrunedRows::all_pruned) {
+            return Ok(Vec::new());
+        }
+        let row_range = self.scan_row_range(row_range);
 
         let ranges = match &self.splits {
             Splits::Natural(vec) => {
@@ -226,6 +258,10 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 continue;
             }
 
+            if pruned.is_some_and(|pruned| !pruned.may_match(&range)) {
+                continue;
+            }
+
             // The counter only ever decreases, so if a previous split has already drained it
             // we can stop building tasks. Splits whose IO is already in flight will still
             // observe the empty counter and short-circuit.
@@ -269,6 +305,22 @@ impl<A: 'static + Send> RepeatedScan<A> {
         };
 
         Ok(stream.filter_map(|chunk| async move { chunk.transpose() }))
+    }
+
+    /// The rows that the scan reads: the intersection of the scan's row range, `row_range`, and
+    /// the bounds of the selection. Returns `None` if nothing restricts the rows.
+    fn scan_row_range(&self, row_range: Option<Range<u64>>) -> Option<Range<u64>> {
+        let selection_range: Option<Range<u64>> = match &self.selection {
+            Selection::IncludeByIndex(buf) if !buf.is_empty() => {
+                Some(buf[0]..buf[buf.len() - 1] + 1)
+            }
+            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => {
+                Some(roaring.min().vortex_expect("empty")..roaring.max().vortex_expect("empty") + 1)
+            }
+            _ => None,
+        };
+        let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
+        intersect_ranges(row_range.as_ref(), selection_range)
     }
 }
 
