@@ -18,7 +18,7 @@ use crate::scan::filter::bound_conjuncts;
 /// The rows of a scan range that the filter can match, after pruning with statistics.
 ///
 /// The scan computes this once, before it builds the split tasks. A split without such rows gets
-/// no task. The scan then does not register the filter and projection reads of that split, and
+/// no task. The scan then does not register the projection reads of that split, and
 /// it does not spend CPU time on it.
 #[derive(Clone, Debug)]
 pub struct PrunedRows {
