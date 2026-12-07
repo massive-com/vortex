@@ -46,11 +46,13 @@ use crate::ArrayFuture;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
+use crate::RowRangesFuture;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::layouts::partitioned::BoundPartitionedExprEval;
 use crate::layouts::struct_::StructLayout;
 use crate::segments::SegmentSource;
+use crate::unpruned_row_ranges;
 
 pub struct StructReader {
     layout: StructLayout,
@@ -386,6 +388,22 @@ impl LayoutReader for StructReader {
         splits.push(split_range.root_row_range().end);
 
         Ok(())
+    }
+
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        match &self.partition_expr(expr)? {
+            Partitioned::Single(name, partition) => self
+                .field_reader(name)?
+                .pruning_row_ranges(row_range, partition)
+                .map_err(|err| {
+                    err.with_context(format!("While pruning row ranges with partition {name}"))
+                }),
+            Partitioned::Multi(_) => Ok(unpruned_row_ranges(row_range)),
+        }
     }
 
     fn pruning_evaluation(

@@ -7,53 +7,51 @@ use std::ops::Range;
 
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
-use vortex_mask::AllOr;
-use vortex_mask::Mask;
 
 use crate::LayoutReader;
 use crate::scan::filter::bound_conjuncts;
 
-/// The rows of a scan range that the filter can match, after pruning with statistics.
+/// The row ranges of a scan range that the filter can match, after pruning with statistics.
 ///
 /// The scan computes this once, before it builds the split tasks. A split without such rows gets
 /// no task. The scan then does not register the projection reads of that split, and
 /// it does not spend CPU time on it.
+///
+/// The ranges come from [`LayoutReader::pruning_row_ranges`], so they have the granularity of
+/// the statistics (for example one zone of rows), not of single rows. The split tasks prune and
+/// filter the rows of each kept split again.
 #[derive(Clone, Debug)]
 pub struct PrunedRows {
-    /// The first row of the pruned range.
-    start: u64,
-    /// One bit for each row of the pruned range. A false bit marks a row that cannot match.
-    mask: Mask,
+    /// The pruned range.
+    range: Range<u64>,
+    /// The sorted, disjoint ranges inside `range` that can hold matching rows.
+    kept: Vec<Range<u64>>,
 }
 
 impl PrunedRows {
-    /// Prunes `row_range` with each conjunct of `filter`, in the order of the conjuncts.
+    /// Prunes `row_range` with each conjunct of `filter`.
     ///
-    /// Each conjunct only prunes the rows that the previous conjuncts kept, as in a split task.
+    /// A row is kept only if every conjunct keeps it.
     pub async fn evaluate(
         reader: &dyn LayoutReader,
         row_range: Range<u64>,
         filter: &BoundExpression,
     ) -> VortexResult<Self> {
-        let len = usize::try_from(row_range.end.saturating_sub(row_range.start))
-            .map_err(|_| vortex_err!("scan row range {row_range:?} does not fit in usize"))?;
-        let mut mask = Mask::new_true(len);
+        let mut kept = if row_range.is_empty() {
+            Vec::new()
+        } else {
+            vec![row_range.clone()]
+        };
         for conjunct in bound_conjuncts(filter) {
-            if mask.all_false() {
+            if kept.is_empty() {
                 break;
             }
-            // The readers return a subset of the input mask, so the result replaces the mask
-            // without another AND over all rows. The contract of `pruning_evaluation` allows a
-            // reader to return more rows. Such a reader only keeps more splits, and the split
-            // tasks prune and filter their rows again.
-            mask = reader
-                .pruning_evaluation(&row_range, &conjunct, mask)?
-                .await?;
+            let conjunct_ranges = reader.pruning_row_ranges(&row_range, &conjunct)?.await?;
+            kept = intersect(&kept, &normalize(conjunct_ranges, &row_range));
         }
         Ok(Self {
-            start: row_range.start,
-            mask,
+            range: row_range,
+            kept,
         })
     }
 
@@ -62,56 +60,86 @@ impl PrunedRows {
     /// Returns true for a range that is not inside the pruned range, because pruning did not
     /// check its rows.
     pub fn may_match(&self, range: &Range<u64>) -> bool {
-        let (Some(start), Some(end)) = (
-            range
-                .start
-                .checked_sub(self.start)
-                .and_then(|s| usize::try_from(s).ok()),
-            range
-                .end
-                .checked_sub(self.start)
-                .and_then(|e| usize::try_from(e).ok()),
-        ) else {
-            return true;
-        };
-        if end > self.mask.len() {
+        if range.start < self.range.start || range.end > self.range.end {
             return true;
         }
-        if start >= end {
+        if range.start >= range.end {
             return false;
         }
-        // Count the true bits of the range in place. `Mask::slices` would build a vector of all
-        // runs of true bits in the pruned range.
-        match self.mask.bit_buffer() {
-            AllOr::All => true,
-            AllOr::None => false,
-            AllOr::Some(bits) => bits.count_range(start, end) > 0,
-        }
+        let first_candidate = self.kept.partition_point(|kept| kept.end <= range.start);
+        self.kept
+            .get(first_candidate)
+            .is_some_and(|kept| kept.start < range.end)
     }
 
     /// Returns true if no row of the pruned range can match the filter.
     pub fn all_pruned(&self) -> bool {
-        self.mask.all_false()
+        self.kept.is_empty()
     }
+}
+
+/// Clips `ranges` to `bounds`, drops empty ranges, sorts them, and merges ranges that overlap or
+/// touch.
+///
+/// The readers return sorted, disjoint ranges. This step keeps the pruning correct if a reader
+/// does not: [`intersect`] needs sorted, disjoint input, or it can drop rows.
+fn normalize(ranges: Vec<Range<u64>>, bounds: &Range<u64>) -> Vec<Range<u64>> {
+    let mut clipped: Vec<Range<u64>> = ranges
+        .into_iter()
+        .map(|r| r.start.max(bounds.start)..r.end.min(bounds.end))
+        .filter(|r| r.start < r.end)
+        .collect();
+    clipped.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(clipped.len());
+    for r in clipped {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// Returns the rows that are in both lists. Both lists must be sorted and disjoint.
+fn intersect(left: &[Range<u64>], right: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while let (Some(l), Some(r)) = (left.get(i), right.get(j)) {
+        let start = l.start.max(r.start);
+        let end = l.end.min(r.end);
+        if start < end {
+            out.push(start..end);
+        }
+        // Advance the range that ends first. The other range can still overlap the next one.
+        if l.end <= r.end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use vortex_mask::Mask;
+    use std::ops::Range;
+    use std::slice::from_ref;
 
     use super::PrunedRows;
+    use super::intersect;
+    use super::normalize;
 
-    fn pruned(start: u64, len: usize, kept: &[(usize, usize)]) -> PrunedRows {
+    fn pruned(range: Range<u64>, kept: &[Range<u64>]) -> PrunedRows {
         PrunedRows {
-            start,
-            mask: Mask::from_slices(len, kept.to_vec()),
+            range,
+            kept: kept.to_vec(),
         }
     }
 
     #[test]
     fn may_match_finds_kept_rows_in_the_range() {
         // Rows 110..120 and 135..140 of the scan range 100..150 can match.
-        let rows = pruned(100, 50, &[(10, 20), (35, 40)]);
+        let rows = pruned(100..150, &[110..120, 135..140]);
 
         assert!(!rows.may_match(&(100..110)));
         assert!(rows.may_match(&(100..111)));
@@ -124,7 +152,7 @@ mod tests {
 
     #[test]
     fn may_match_keeps_ranges_outside_the_pruned_range() {
-        let rows = pruned(100, 50, &[]);
+        let rows = pruned(100..150, &[]);
 
         assert!(rows.all_pruned());
         assert!(!rows.may_match(&(100..150)));
@@ -134,12 +162,38 @@ mod tests {
 
     #[test]
     fn may_match_with_all_rows_kept() {
-        let rows = PrunedRows {
-            start: 0,
-            mask: Mask::new_true(10),
-        };
+        let rows = pruned(0..10, &[Range { start: 0, end: 10 }]);
 
         assert!(!rows.all_pruned());
         assert!(rows.may_match(&(3..4)));
+    }
+
+    #[test]
+    fn intersect_keeps_rows_in_both_lists() {
+        assert_eq!(
+            intersect(&[0..10, 20..30, 40..50], &[5..25, 28..45]),
+            vec![5..10, 20..25, 28..30, 40..45]
+        );
+        let first = Range { start: 0, end: 10 };
+        let next = Range { start: 10, end: 20 };
+        let all = Range { start: 0, end: 100 };
+        assert_eq!(intersect(&[first], &[next]), Vec::<Range<u64>>::new());
+        assert_eq!(intersect(from_ref(&all), &[]), Vec::<Range<u64>>::new());
+        assert_eq!(intersect(from_ref(&all), from_ref(&all)), vec![all]);
+    }
+
+    #[test]
+    fn normalize_clips_sorts_and_merges() {
+        assert_eq!(
+            normalize(
+                vec![30..40, 0..10, 5..15, 15..20, 90..120, 50..50],
+                &(2..100)
+            ),
+            vec![2..20, 30..40, 90..100]
+        );
+        assert_eq!(
+            normalize(vec![0..1, 200..300], &(10..100)),
+            Vec::<Range<u64>>::new()
+        );
     }
 }

@@ -546,7 +546,9 @@ mod test {
     use std::task::Poll;
     use std::time::Duration;
 
+    use futures::FutureExt;
     use futures::Stream;
+    use futures::future::ready;
     use futures::task::noop_waker_ref;
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
@@ -577,6 +579,7 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::RowRangesFuture;
     use crate::RowSplits;
     use crate::SplitRange;
     use crate::scan::test::SCAN_SESSION;
@@ -1056,7 +1059,8 @@ mod test {
     /// A reader of the values `0..row_count` as `i64`, with a split every `split_len` rows.
     ///
     /// Pruning and the filter keep only the rows in `kept`. The reader records the row ranges of
-    /// its pruning and projection calls.
+    /// its pruning calls (row ranges of the whole scan and masks of the split tasks) and of its
+    /// projection calls.
     #[derive(Debug)]
     struct PruningLayoutReader {
         name: Arc<str>,
@@ -1134,6 +1138,21 @@ mod test {
                 }
             }
             Ok(())
+        }
+
+        fn pruning_row_ranges(
+            &self,
+            row_range: &Range<u64>,
+            _expr: &BoundExpression,
+        ) -> VortexResult<RowRangesFuture> {
+            self.pruning_ranges.lock().push(row_range.clone());
+            let ranges = self
+                .kept
+                .iter()
+                .map(|kept| kept.start.max(row_range.start)..kept.end.min(row_range.end))
+                .filter(|kept| kept.start < kept.end)
+                .collect();
+            Ok(ready(Ok(ranges)).boxed())
         }
 
         fn pruning_evaluation(

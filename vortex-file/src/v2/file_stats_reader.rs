@@ -10,6 +10,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::FutureExt;
+use futures::future::ready;
 use vortex_array::MaskFuture;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
@@ -20,6 +22,7 @@ use vortex_error::VortexResult;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
+use vortex_layout::RowRangesFuture;
 use vortex_layout::RowSplits;
 use vortex_layout::SplitRange;
 use vortex_mask::Mask;
@@ -86,6 +89,19 @@ impl FileStatsLayoutReader {
     pub fn file_stats(&self) -> &FileStatistics {
         &self.file_stats
     }
+
+    /// Returns true if the file-level statistics prove `expr` false for every row.
+    ///
+    /// The result is cached per expression.
+    fn prunes_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        let key = ExactBoundExpr(expr.clone());
+        if let Some(pruned) = self.prune_cache.get(&key) {
+            return Ok(*pruned);
+        }
+        let pruned = self.evaluate_file_stats(expr)?;
+        self.prune_cache.insert(key, pruned);
+        Ok(pruned)
+    }
 }
 
 impl LayoutReader for FileStatsLayoutReader {
@@ -110,27 +126,25 @@ impl LayoutReader for FileStatsLayoutReader {
         self.child.register_splits(field_mask, split_range, splits)
     }
 
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        if self.prunes_file(expr)? {
+            Ok(ready(Ok(Vec::new())).boxed())
+        } else {
+            self.child.pruning_row_ranges(row_range, expr)
+        }
+    }
+
     fn pruning_evaluation(
         &self,
         row_range: &Range<u64>,
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        let key = ExactBoundExpr(expr.clone());
-
-        // Check cache first with read-only lock.
-        if let Some(pruned) = self.prune_cache.get(&key) {
-            if *pruned {
-                return Ok(MaskFuture::ready(Mask::new_false(mask.len())));
-            }
-            return self.child.pruning_evaluation(row_range, expr, mask);
-        }
-
-        // Evaluate and cache.
-        let pruned = self.evaluate_file_stats(expr)?;
-        self.prune_cache.insert(key, pruned);
-
-        if pruned {
+        if self.prunes_file(expr)? {
             Ok(MaskFuture::ready(Mask::new_false(mask.len())))
         } else {
             self.child.pruning_evaluation(row_range, expr, mask)
