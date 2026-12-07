@@ -3,7 +3,6 @@
 
 //! Pruning of the whole scan range before the scan builds its split tasks.
 
-use std::ops::BitAnd;
 use std::ops::Range;
 
 use vortex_array::expr::BoundExpression;
@@ -44,10 +43,13 @@ impl PrunedRows {
             if mask.all_false() {
                 break;
             }
-            let conjunct_mask = reader
-                .pruning_evaluation(&row_range, &conjunct, mask.clone())?
+            // The readers return a subset of the input mask, so the result replaces the mask
+            // without another AND over all rows. The contract of `pruning_evaluation` allows a
+            // reader to return more rows. Such a reader only keeps more splits, and the split
+            // tasks prune and filter their rows again.
+            mask = reader
+                .pruning_evaluation(&row_range, &conjunct, mask)?
                 .await?;
-            mask = mask.bitand(&conjunct_mask);
         }
         Ok(Self {
             start: row_range.start,
@@ -78,16 +80,12 @@ impl PrunedRows {
         if start >= end {
             return false;
         }
-        match self.mask.slices() {
+        // Count the true bits of the range in place. `Mask::slices` would build a vector of all
+        // runs of true bits in the pruned range.
+        match self.mask.bit_buffer() {
             AllOr::All => true,
             AllOr::None => false,
-            // The slices are the sorted, disjoint runs of true bits. Each run ends before its end.
-            AllOr::Some(slices) => {
-                let first_candidate = slices.partition_point(|&(_, run_end)| run_end <= start);
-                slices
-                    .get(first_candidate)
-                    .is_some_and(|&(run_start, _)| run_start < end)
-            }
+            AllOr::Some(bits) => bits.count_range(start, end) > 0,
         }
     }
 
