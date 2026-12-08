@@ -5,7 +5,9 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::future::ready;
 use futures::try_join;
 use once_cell::sync::OnceCell;
 use vortex_array::ArrayRef;
@@ -218,6 +220,23 @@ pub trait LayoutReader: 'static + Send + Sync {
         splits: &mut RowSplits,
     ) -> VortexResult<()>;
 
+    /// Returns the row ranges of `row_range` that can hold rows matching `expr`.
+    ///
+    /// A row outside the returned ranges is proven false for `expr`, like a false bit of
+    /// [`pruning_evaluation`](Self::pruning_evaluation). A reader prunes at the granularity of
+    /// its statistics (for example one zone of rows), so the result stays small for a large
+    /// range. The ranges are sorted, do not overlap, and lie inside `row_range`.
+    ///
+    /// The default implementation proves nothing and returns `row_range`. The scan uses this
+    /// method once for the whole scan range, to skip the splits that cannot match.
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        _expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        Ok(unpruned_row_ranges(row_range))
+    }
+
     /// Returns a mask where all false values are proven to be false in the given expression.
     ///
     /// The returned mask **does not** need to have been intersected with the input mask.
@@ -263,6 +282,21 @@ pub trait LayoutReader: 'static + Send + Sync {
 
 /// Future resolving to a projected Vortex array.
 pub type ArrayFuture = BoxFuture<'static, VortexResult<ArrayRef>>;
+
+/// Future resolving to the row ranges that can hold matching rows, as returned by
+/// [`LayoutReader::pruning_row_ranges`].
+pub type RowRangesFuture = BoxFuture<'static, VortexResult<Vec<Range<u64>>>>;
+
+/// Returns `row_range` as the only range that can hold matching rows, or no range if it is
+/// empty. Readers use it where they cannot prune.
+pub fn unpruned_row_ranges(row_range: &Range<u64>) -> RowRangesFuture {
+    let ranges = if row_range.is_empty() {
+        Vec::new()
+    } else {
+        vec![row_range.clone()]
+    };
+    ready(Ok(ranges)).boxed()
+}
 
 /// Helpers for futures that resolve to arrays.
 pub trait ArrayFutureExt {
