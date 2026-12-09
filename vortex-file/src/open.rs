@@ -350,9 +350,7 @@ impl VortexOpenOptions {
         )));
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
-        let cacheable = self
-            .segment_cache_scope
-            .cacheable_segments(footer.layout().as_ref())?;
+        let cacheable = footer.cacheable_segments(self.segment_cache_scope)?;
         let segment_source: Arc<dyn SegmentSource> = Arc::new(
             SegmentCacheSourceAdapter::new(segment_cache, segment_source)
                 .with_cacheable_segments(cacheable),

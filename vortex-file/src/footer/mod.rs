@@ -15,6 +15,7 @@ mod postscript;
 mod segment;
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 mod serializer;
 pub use serializer::*;
@@ -36,8 +37,11 @@ use vortex_flatbuffers::footer as fb;
 use vortex_layout::LayoutEncodingId;
 use vortex_layout::LayoutRef;
 use vortex_layout::layout_from_flatbuffer_with_options;
+use vortex_layout::segments::SegmentCacheScope;
+use vortex_layout::segments::SegmentId;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_utils::aliases::hash_set::HashSet;
 
 /// Maximum number of user-defined metadata segments. Keeps postscript bookkeeping small so the
 /// footer and required segments still fit the initial tail read.
@@ -64,6 +68,9 @@ pub struct Footer {
     array_read_ctx: ReadContext,
     // The approximate size of the footer in bytes, used for caching and memory management.
     approx_byte_size: Option<usize>,
+    // The zone-map segments of the layout, built at the first open with
+    // `SegmentCacheScope::ZoneMaps`. Clones share it, so a cached footer builds it once.
+    zone_map_segments: Arc<OnceLock<Arc<HashSet<SegmentId>>>>,
 }
 
 impl Footer {
@@ -80,6 +87,7 @@ impl Footer {
             metadata: Arc::from([]),
             array_read_ctx,
             approx_byte_size: None,
+            zone_map_segments: Arc::default(),
         }
     }
 
@@ -152,6 +160,7 @@ impl Footer {
             metadata,
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
+            zone_map_segments: Arc::default(),
         })
     }
 
@@ -209,6 +218,38 @@ impl Footer {
     /// Returns the [`DType`] of the file.
     pub fn dtype(&self) -> &DType {
         self.root_layout.dtype()
+    }
+
+    /// Returns the segments of this file that may use the segment cache under `scope`, or `None`
+    /// for every segment.
+    ///
+    /// The zone-map set of [`SegmentCacheScope::ZoneMaps`] is built once per footer. Clones of
+    /// this footer share it, so later opens with a cached footer do not walk the layout tree.
+    pub fn cacheable_segments(
+        &self,
+        scope: SegmentCacheScope,
+    ) -> VortexResult<Option<Arc<HashSet<SegmentId>>>> {
+        if scope == SegmentCacheScope::All {
+            return Ok(None);
+        }
+        if let Some(segments) = self.zone_map_segments.get() {
+            return Ok(Some(Arc::clone(segments)));
+        }
+        let segments = Arc::new(
+            scope
+                .cacheable_segments(self.root_layout.as_ref())?
+                .unwrap_or_default(),
+        );
+        // Two opens can race to build the set. Both sets are equal; the first one is kept.
+        Ok(Some(Arc::clone(
+            self.zone_map_segments.get_or_init(|| segments),
+        )))
+    }
+
+    /// Returns the zone-map segment set if an open has built it already.
+    #[cfg(test)]
+    pub(crate) fn built_zone_map_segments(&self) -> Option<&Arc<HashSet<SegmentId>>> {
+        self.zone_map_segments.get()
     }
 
     /// Returns the approximate size of the footer in bytes, used for caching and memory management.

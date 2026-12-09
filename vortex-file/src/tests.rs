@@ -3085,6 +3085,57 @@ async fn segment_cache_all_scope_stores_data_segments() -> VortexResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn zone_map_segment_set_is_built_at_the_first_open_and_shared_by_footer_clones()
+-> VortexResult<()> {
+    let (footer, buf) = sorted_key_file().await?;
+    let expected = SegmentCacheScope::ZoneMaps
+        .cacheable_segments(footer.layout().as_ref())?
+        .vortex_expect("zone map scope returns a segment set");
+    assert!(!expected.is_empty());
+    assert!(footer.built_zone_map_segments().is_none());
+
+    let cache = Arc::new(MokaSegmentCache::new(1 << 30));
+    let mut opened_sets = Vec::new();
+    for _ in 0..2 {
+        let file = SESSION
+            .open_options()
+            .with_footer(footer.clone())
+            .with_segment_cache(Arc::<MokaSegmentCache>::clone(&cache))
+            .with_segment_cache_scope(SegmentCacheScope::ZoneMaps)
+            .open_read(buf.clone())
+            .await?;
+        let set = file
+            .footer()
+            .built_zone_map_segments()
+            .vortex_expect("the open builds the set");
+        opened_sets.push(Arc::clone(set));
+    }
+
+    let built = footer
+        .built_zone_map_segments()
+        .vortex_expect("the open of a clone builds the set of the original footer");
+    assert_eq!(**built, expected);
+    assert!(opened_sets.iter().all(|set| Arc::ptr_eq(set, built)));
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn segment_cache_all_scope_builds_no_zone_map_segment_set() -> VortexResult<()> {
+    let (footer, buf) = sorted_key_file().await?;
+    SESSION
+        .open_options()
+        .with_footer(footer.clone())
+        .with_segment_cache(Arc::new(MokaSegmentCache::new(1 << 30)))
+        .with_segment_cache_scope(SegmentCacheScope::All)
+        .open_read(buf)
+        .await?;
+    assert!(footer.built_zone_map_segments().is_none());
+    Ok(())
+}
+
 /// Writes a file sorted by `key: i64` with 40 keys of 1,000 rows each, a column `val: i64` with
 /// the row number, and a column `noise: i64`. The chunks and zones have 1,024 rows, so each chunk
 /// holds one or two keys.
