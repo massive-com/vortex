@@ -5,6 +5,7 @@ use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::try_join_all;
 use tracing::trace;
@@ -25,11 +26,13 @@ use crate::LayoutReader;
 use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
+use crate::RowRangesFuture;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::layouts::zoned::spec::ZoneMapSpec;
+use crate::scan::prune::intersect;
 use crate::segments::SegmentSource;
 
 pub struct ZonedReader {
@@ -125,6 +128,33 @@ fn kept_rows(pruned_zones: &Mask, zone_len: u64, row_range: &Range<u64>) -> Vort
     Ok(Mask::from(kept.freeze()))
 }
 
+/// Returns the sorted, disjoint row ranges of `row_range` that lie in zones which
+/// `pruned_zones` does not prune.
+///
+/// `pruned_zones` has one value for each zone of `zone_len` rows.
+fn kept_ranges(
+    pruned_zones: &Mask,
+    zone_len: u64,
+    row_range: &Range<u64>,
+) -> VortexResult<Vec<Range<u64>>> {
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for zone in row_range.start / zone_len..row_range.end.div_ceil(zone_len) {
+        if pruned_zones.value(usize::try_from(zone)?) {
+            continue;
+        }
+        let start = zone.saturating_mul(zone_len).max(row_range.start);
+        let end = (zone + 1).saturating_mul(zone_len).min(row_range.end);
+        if start >= end {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    Ok(ranges)
+}
+
 impl LayoutReader for ZonedReader {
     fn name(&self) -> &Arc<str> {
         &self.name
@@ -150,6 +180,45 @@ impl LayoutReader for ZonedReader {
     ) -> VortexResult<()> {
         self.data_child()?
             .register_splits(field_mask, split_range, splits)
+    }
+
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        let pruning: Vec<_> = self
+            .pruning
+            .iter()
+            .filter_map(|pruning| Some((pruning.zone_len(), pruning.pruning_futures(expr)?)))
+            .collect();
+        if pruning.is_empty() {
+            return self.data_child()?.pruning_row_ranges(row_range, expr);
+        }
+
+        // The zone maps decide per zone, so the result has at most one range per zone. The data
+        // child is not asked: it holds no statistics for smaller units in the layouts that the
+        // file writer builds.
+        let row_range = row_range.clone();
+        Ok(async move {
+            let unread = pruning
+                .iter()
+                .map(|(_, futures)| &futures.zone_map)
+                .filter(|zone_map| zone_map.peek().is_none())
+                .cloned();
+            try_join_all(unread).await?;
+
+            let mut ranges = vec![row_range.clone()];
+            for (zone_len, futures) in pruning {
+                if ranges.is_empty() {
+                    break;
+                }
+                let pruned_zones = futures.result.await?.mask()?;
+                ranges = intersect(&ranges, &kept_ranges(&pruned_zones, zone_len, &row_range)?);
+            }
+            Ok(ranges)
+        }
+        .boxed())
     }
 
     fn pruning_evaluation(
@@ -254,6 +323,7 @@ impl LayoutReader for ZonedReader {
 #[cfg(test)]
 mod test {
     use std::num::NonZeroUsize;
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicUsize;
@@ -414,6 +484,34 @@ mod test {
                 result,
                 Mask::from_iter([false, false, false, false, false, false, true, true, true])
             );
+        })
+    }
+
+    #[rstest]
+    fn test_stats_pruning_row_ranges(
+        #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) {
+        block_on(|handle| async {
+            let row_count = layout.row_count();
+            let session = session_with_handle(handle);
+            let reader = layout
+                .new_reader("".into(), segments, &session, &Default::default())
+                .unwrap();
+            let row_ranges = async |range: Range<u64>, value: i32| {
+                let expr = gt(root(), lit(value)).bind(reader.dtype()).unwrap();
+                reader
+                    .pruning_row_ranges(&range, &expr)
+                    .unwrap()
+                    .await
+                    .unwrap()
+            };
+
+            // Zones of 3 rows: [1, 2, 3], [4, 5, 6], [7, 8, 9].
+            assert_eq!(row_ranges(0..row_count, 7).await, vec![6..9]);
+            assert_eq!(row_ranges(2..8, 7).await, vec![6..8]);
+            assert_eq!(row_ranges(1..8, 0).await, vec![1..8]);
+            assert!(row_ranges(0..row_count, 9).await.is_empty());
+            assert!(row_ranges(0..5, 7).await.is_empty());
         })
     }
 

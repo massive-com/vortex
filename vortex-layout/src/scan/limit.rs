@@ -48,6 +48,12 @@ impl RowLimit {
         mask.limit(granted)
     }
 
+    /// Reserve rows selected by `mask` and retain only the latest granted rows in that mask.
+    pub(crate) fn limit_last(&self, mask: Mask) -> Mask {
+        let granted = self.take(mask.true_count());
+        mask.limit_last(granted)
+    }
+
     /// Reserve up to `rows` rows, returning how many the remaining budget granted.
     pub(crate) fn take(&self, rows: usize) -> usize {
         let requested = u64::try_from(rows).unwrap_or(u64::MAX);

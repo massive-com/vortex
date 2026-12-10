@@ -10,6 +10,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::FutureExt;
+use futures::future::ready;
 use vortex_array::MaskFuture;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
@@ -19,6 +21,7 @@ use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
+use vortex_layout::RowRangesFuture;
 use vortex_layout::RowSplits;
 use vortex_layout::SplitRange;
 use vortex_layout::expr_cache::WeakExprCache;
@@ -85,6 +88,18 @@ impl LayoutReader for FileStatsLayoutReader {
             &self.session,
             expr,
         )
+    }
+
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        if self.can_prune_file(expr)? {
+            Ok(ready(Ok(Vec::new())).boxed())
+        } else {
+            self.child.pruning_row_ranges(row_range, expr)
+        }
     }
 
     fn split_pruning_evaluation(

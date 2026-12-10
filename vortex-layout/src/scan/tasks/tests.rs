@@ -163,6 +163,7 @@ fn scan_counters_after_deferred_pruning(
         filter: Some(Arc::new(FilterExpr::new(predicate))),
         reader: Arc::<DeferredReader>::clone(&reader),
         projection: BoundExpression::new_root(reader.dtype.clone()),
+        reversed: false,
         session: SCAN_SESSION.clone(),
         recorder: ScanRecorder::new(Some(Arc::clone(&usage)), None),
     });

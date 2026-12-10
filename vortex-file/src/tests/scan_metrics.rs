@@ -162,9 +162,11 @@ async fn test_scan_rejection_counters(
 #[rstest]
 #[case::row_index(eq(row_idx(), lit(20u64)), [4, 0, 4, 0, 1], 0)]
 #[case::partial(eq(row_idx(), lit(3u64)), [4, 0, 3, 0, 1], 1)]
+// The scan prunes the splits with the statistics of `value` before it builds their tasks, so
+// the order of the conjuncts does not matter.
 #[case::row_index_first(
     and(eq(row_idx(), lit(20u64)), eq(col("value"), lit(50i32))),
-    [4, 0, 4, 0, 1],
+    [4, 4, 0, 0, 1],
     0,
 )]
 #[case::statistics_first(

@@ -38,10 +38,12 @@ use vortex_session::VortexSession;
 
 use crate::ArrayFuture;
 use crate::LayoutReader;
+use crate::RowRangesFuture;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::partitioned::PartitionedEval;
+use crate::unpruned_row_ranges;
 
 pub struct RowIdxLayoutReader {
     name: Arc<str>,
@@ -227,6 +229,21 @@ impl LayoutReader for RowIdxLayoutReader {
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
         self.child.register_splits(field_mask, split_range, splits)
+    }
+
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        match &self.partition_expr(expr)? {
+            Partitioning::Child(expr) => self.child.pruning_row_ranges(row_range, expr),
+            // The split tasks evaluate row index expressions exactly. Without statistics, a
+            // range result would cost as much as that evaluation.
+            Partitioning::RowIdx(_) | Partitioning::Partitioned(..) => {
+                Ok(unpruned_row_ranges(row_range))
+            }
+        }
     }
 
     fn pruning_evaluation(

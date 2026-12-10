@@ -11,11 +11,14 @@ use std::io;
 use std::iter;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::pin_mut;
 #[cfg(feature = "object_store")]
 use object_store::ObjectStoreExt;
@@ -58,6 +61,7 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::MapBuilder;
 use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
@@ -118,7 +122,9 @@ use vortex_expr::root;
 use vortex_functions::expr::is_nan;
 use vortex_functions::expr::lower;
 use vortex_functions::expr::select;
+use vortex_io::CoalesceConfig;
 use vortex_io::IoBuf;
+use vortex_io::VortexReadAt;
 use vortex_io::VortexWrite;
 #[cfg(feature = "object_store")]
 use vortex_io::object_store::ObjectStoreWrite;
@@ -135,6 +141,12 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::segments::FileSegmentCache;
+use vortex_layout::segments::MokaSegmentCache;
+use vortex_layout::segments::SegmentCache;
+use vortex_layout::segments::SegmentCacheScope;
+use vortex_layout::segments::SegmentEviction;
+use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
@@ -144,6 +156,7 @@ use vortex_temporal::datetime::Timestamp;
 use vortex_temporal::datetime::TimestampOptions;
 use vortex_zigzag::ZigZag;
 
+use crate::Footer;
 use crate::MAX_METADATA_SEGMENTS;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::OpenOptionsSessionExt;
@@ -3168,7 +3181,7 @@ async fn test_file_metadata_roundtrip() -> VortexResult<()> {
         segments_end,
         summary.footer().metadata_segment("large").unwrap().offset + large.len() as u64
     );
-    let mut deserializer = crate::Footer::deserializer(
+    let mut deserializer = Footer::deserializer(
         ByteBuffer::copy_from(&bytes[segments_end as usize..]),
         SESSION.clone(),
     )
@@ -3917,7 +3930,7 @@ async fn test_segment_ordering_zonemaps_after_data(
             .all(|offset| *offset < segments_end)
     );
     assert_eq!(buf.len() as u64, summary.size());
-    let mut deserializer = crate::Footer::deserializer(
+    let mut deserializer = Footer::deserializer(
         ByteBuffer::copy_from(&buf[segments_end as usize..]),
         SESSION.clone(),
     )
@@ -4458,6 +4471,452 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
     assert!(
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn limit_with_filter_straddles_split_boundary() -> VortexResult<()> {
+    let chunks = (0..3)
+        .map(|chunk_idx| {
+            let base = chunk_idx * 100;
+            (base..base + 100).collect::<PrimitiveArray>().into_array()
+        })
+        .collect::<Vec<_>>();
+    let numbers = ChunkedArray::from_iter(chunks).into_array();
+    let array = StructArray::from_fields(&[("n", numbers)])?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let result = file
+        .scan()?
+        .with_split_by(SplitBy::RowCount(100))
+        .with_filter(bind_scan_expr(
+            &file,
+            gt_eq(get_item("n", root()), lit(0_i32)),
+        ))
+        .with_limit(250)
+        .into_array_stream()?
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    assert_eq!(n_values(result)?, (0..250).collect::<Vec<_>>());
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn limit_zero_with_filter_yields_no_rows() -> VortexResult<()> {
+    let numbers = (0..200).collect::<PrimitiveArray>().into_array();
+    let array = StructArray::from_fields(&[("n", numbers)])?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let result = file
+        .scan()?
+        .with_filter(bind_scan_expr(
+            &file,
+            gt_eq(get_item("n", root()), lit(0_i32)),
+        ))
+        .with_limit(0)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+
+    assert_eq!(result.len(), 0);
+    Ok(())
+}
+
+/// Writes a file with one `n: i32` column with the values `0..400`.
+async fn four_split_file() -> VortexResult<VortexFile> {
+    let chunks = (0..4)
+        .map(|chunk_idx| {
+            let base = chunk_idx * 100;
+            (base..base + 100).collect::<PrimitiveArray>().into_array()
+        })
+        .collect::<Vec<_>>();
+    let numbers = ChunkedArray::from_iter(chunks).into_array();
+    let array = StructArray::from_fields(&[("n", numbers)])?.into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    SESSION.open_options().open_buffer(buf)
+}
+
+/// Starts a scan of [`four_split_file`] with one split per 100 rows.
+fn scan_in_four_splits(file: &VortexFile) -> VortexResult<ScanBuilder<ArrayRef>> {
+    let scan = file.scan()?.with_split_by(SplitBy::RowCount(100));
+    let splits = scan.full_file_splits()?;
+    assert_eq!(splits, [0, 100, 200, 300, 400], "expected 4 splits");
+    Ok(scan)
+}
+
+/// Returns the values of column `n` of the scanned chunks, in output order.
+fn n_values(chunks: impl IntoIterator<Item = ArrayRef>) -> VortexResult<Vec<i32>> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut values = Vec::new();
+    for chunk in chunks {
+        let chunk = chunk.execute::<StructArray>(&mut ctx)?;
+        let numbers = chunk
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        values.extend_from_slice(numbers.as_slice::<i32>());
+    }
+    Ok(values)
+}
+
+/// The filter `50 <= n < 350` matches rows in all 4 splits.
+fn range_filter(file: &VortexFile) -> BoundExpression {
+    bind_scan_expr(
+        file,
+        and(
+            gt_eq(get_item("n", root()), lit(50_i32)),
+            lt(get_item("n", root()), lit(350_i32)),
+        ),
+    )
+}
+
+/// An ordered scan with a filter and a limit returns the first matching rows in scan order. A
+/// reversed scan returns the last matching rows, in reverse order.
+#[rstest]
+#[case::native_one_split(false, 1, 30, (50..80).collect())]
+#[case::native_across_splits(false, 4, 120, (50..170).collect())]
+#[case::reversed_one_split(true, 1, 30, (320..350).rev().collect())]
+#[case::reversed_across_splits(true, 4, 120, (230..350).rev().collect())]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn ordered_limit_with_filter_returns_first_rows_in_scan_order(
+    #[case] reversed: bool,
+    #[case] concurrency: usize,
+    #[case] limit: u64,
+    #[case] expected: Vec<i32>,
+) -> VortexResult<()> {
+    let file = four_split_file().await?;
+    let chunks = scan_in_four_splits(&file)?
+        .with_filter(range_filter(&file))
+        .with_ordered(true)
+        .with_reversed(reversed)
+        .with_concurrency(concurrency)
+        .with_limit(limit)
+        .into_array_stream()?
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    assert_eq!(n_values(chunks)?, expected);
+    Ok(())
+}
+
+/// A reversed scan without a filter returns the last rows of the file.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn reversed_limit_without_filter_returns_last_rows() -> VortexResult<()> {
+    let file = four_split_file().await?;
+    let chunks = scan_in_four_splits(&file)?
+        .with_reversed(true)
+        .with_limit(130)
+        .into_array_stream()?
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    assert_eq!(n_values(chunks)?, (270..400).rev().collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Write a two-column file with zone maps, scan it with a filter through a segment cache of the
+/// given scope, and return the file footer and the IDs of the segments that ended up in the cache.
+async fn cached_segments_after_filtered_scan(
+    scope: SegmentCacheScope,
+) -> VortexResult<(Footer, Vec<SegmentId>)> {
+    let n = 100_000;
+    let numbers = PrimitiveArray::from_iter(0..n).into_array();
+    let floats = PrimitiveArray::from_iter((0..n).map(|i| f64::from(i) * 0.1)).into_array();
+    let st = StructArray::from_fields(&[("numbers", numbers), ("floats", floats)])?;
+
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let footer = summary.footer().clone();
+
+    let cache = Arc::new(MokaSegmentCache::new(1 << 30, SegmentEviction::Lru).for_file("file"));
+    // Pass the footer so that no segment comes from the initial footer read.
+    let file = SESSION
+        .open_options()
+        .with_footer(footer.clone())
+        .with_segment_cache(Arc::<FileSegmentCache>::clone(&cache))
+        .with_segment_cache_scope(scope)
+        .open_read(buf.freeze())
+        .await?;
+    let result = file
+        .scan()?
+        .with_filter(bind_scan_expr(
+            &file,
+            gt_eq(get_item("numbers", root()), lit(90_000i32)),
+        ))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_eq!(result.len(), 10_000);
+
+    let mut cached = Vec::new();
+    for id in 0..footer.segment_map().len() {
+        let id = SegmentId::from(u32::try_from(id).vortex_expect("segment count fits in u32"));
+        if cache.get(id).await?.is_some() {
+            cached.push(id);
+        }
+    }
+    Ok((footer, cached))
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn segment_cache_zone_map_scope_stores_only_zone_maps() -> VortexResult<()> {
+    let (footer, cached) = cached_segments_after_filtered_scan(SegmentCacheScope::ZoneMaps).await?;
+    let zone_maps = SegmentCacheScope::ZoneMaps
+        .cacheable_segments(footer.layout().as_ref())?
+        .vortex_expect("zone map scope returns a segment set");
+
+    assert!(!zone_maps.is_empty());
+    assert!(zone_maps.len() < footer.segment_map().len());
+    assert!(!cached.is_empty(), "the filter reads zone maps");
+    assert!(cached.iter().all(|id| zone_maps.contains(id)), "{cached:?}");
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn segment_cache_all_scope_stores_data_segments() -> VortexResult<()> {
+    let (footer, cached) = cached_segments_after_filtered_scan(SegmentCacheScope::All).await?;
+    let zone_maps = SegmentCacheScope::ZoneMaps
+        .cacheable_segments(footer.layout().as_ref())?
+        .vortex_expect("zone map scope returns a segment set");
+
+    assert!(
+        cached.iter().any(|id| !zone_maps.contains(id)),
+        "{cached:?}"
+    );
+    Ok(())
+}
+
+/// Writes a file sorted by `key: i64` with 40 keys of 1,000 rows each, a column `val: i64` with
+/// the row number, and a column `noise: i64`. The chunks and zones have 1,024 rows, so each chunk
+/// holds one or two keys.
+async fn sorted_key_file() -> VortexResult<(Footer, ByteBuffer)> {
+    let rows = 40_000_i64;
+    let keys = PrimitiveArray::from_iter((0..rows).map(|row| row / 1_000)).into_array();
+    let vals = PrimitiveArray::from_iter(0..rows).into_array();
+    // Values that do not compress, so that the file has a realistic size for its row count.
+    let noise = PrimitiveArray::from_iter((0..rows).map(|row| {
+        let mixed = (row as u64 ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (mixed ^ (mixed >> 31)) as i64
+    }))
+    .into_array();
+    let array =
+        StructArray::from_fields(&[("key", keys), ("val", vals), ("noise", noise)])?.into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_row_block_size(1_024)
+        .with_data_block_target_bytes(None)
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+    Ok((summary.footer().clone(), buf.freeze()))
+}
+
+/// Returns the `i64` values of the first field of the scanned chunks, in output order.
+fn first_field_i64(chunks: impl IntoIterator<Item = ArrayRef>) -> VortexResult<Vec<i64>> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut values = Vec::new();
+    for chunk in chunks {
+        let chunk = chunk.execute::<StructArray>(&mut ctx)?;
+        let field = chunk
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        values.extend_from_slice(field.as_slice::<i64>());
+    }
+    Ok(values)
+}
+
+/// Scans `val` from [`sorted_key_file`] with `filter`, after `configure` sets the scan options.
+async fn scan_sorted_key_file(
+    file: &VortexFile,
+    filter: Expression,
+    configure: impl FnOnce(ScanBuilder<ArrayRef>) -> ScanBuilder<ArrayRef>,
+) -> VortexResult<Vec<i64>> {
+    let scan = file
+        .scan()?
+        .with_projection(bind_scan_expr(file, select(["val"], root())))
+        .with_filter(bind_scan_expr(file, filter));
+    let chunks = configure(scan)
+        .into_array_stream()?
+        .try_collect::<Vec<_>>()
+        .await?;
+    first_field_i64(chunks)
+}
+
+/// The scan prunes the whole file once and skips the splits without matching rows. It must
+/// return the same rows as the filter applied in memory.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn pruned_scan_returns_the_same_rows_as_the_filter() -> VortexResult<()> {
+    let (_, buf) = sorted_key_file().await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let key = || get_item("key", root());
+    let val = || get_item("val", root());
+
+    type RowFilter = fn(i64, i64) -> bool;
+    let cases: Vec<(&str, Expression, RowFilter)> = vec![
+        ("one key", eq(key(), lit(7_i64)), |k, _| k == 7),
+        (
+            "one key and a value bound",
+            and(eq(key(), lit(7_i64)), gt_eq(val(), lit(7_500_i64))),
+            |k, v| k == 7 && v >= 7_500,
+        ),
+        (
+            "two keys far apart",
+            or(eq(key(), lit(3_i64)), eq(key(), lit(31_i64))),
+            |k, _| k == 3 || k == 31,
+        ),
+        ("a key range", gt_eq(key(), lit(38_i64)), |k, _| k >= 38),
+        ("a missing key", eq(key(), lit(100_i64)), |_, _| false),
+        (
+            "a value bound that zone maps cannot prune",
+            and(lt(key(), lit(40_i64)), eq(val(), lit(12_345_i64))),
+            |_, v| v == 12_345,
+        ),
+    ];
+
+    for (name, filter, keep) in cases {
+        let actual = scan_sorted_key_file(&file, filter, |scan| scan).await?;
+        let expected = (0..40_000_i64)
+            .filter(|&row| keep(row / 1_000, row))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{name}");
+    }
+    Ok(())
+}
+
+/// After pruning, an ordered or reversed scan still gives the limit to the first matching rows
+/// in scan order, and a row range still restricts the rows.
+#[rstest]
+#[case::limit(false, None, 5, (7_000..7_005).collect())]
+#[case::reversed_limit(true, None, 5, (31_995..32_000).rev().collect())]
+#[case::row_range(false, Some(7_500..31_500), 2_000, (7_500..8_000).chain(31_000..31_500).collect())]
+#[case::reversed_row_range(true, Some(7_500..31_500), 600, (31_000..31_500).rev().chain((7_900..8_000).rev()).collect())]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn pruned_scan_keeps_limit_and_row_range(
+    #[case] reversed: bool,
+    #[case] row_range: Option<std::ops::Range<u64>>,
+    #[case] limit: u64,
+    #[case] expected: Vec<i64>,
+) -> VortexResult<()> {
+    let (_, buf) = sorted_key_file().await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let filter = or(
+        eq(get_item("key", root()), lit(7_i64)),
+        eq(get_item("key", root()), lit(31_i64)),
+    );
+
+    let actual = scan_sorted_key_file(&file, filter, |scan| {
+        let scan = scan.with_reversed(reversed).with_limit(limit);
+        match row_range {
+            Some(row_range) => scan.with_row_range(row_range),
+            None => scan,
+        }
+    })
+    .await?;
+
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+/// A [`ByteBuffer`] reader that merges nearby reads with the object storage rule, as Atlas does
+/// for files on object storage and on the disk cache, and counts the bytes that it reads.
+#[derive(Clone)]
+struct ObjectStorageReadAt {
+    inner: ByteBuffer,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl VortexReadAt for ObjectStorageReadAt {
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        Some(CoalesceConfig::object_storage())
+    }
+
+    fn concurrency(&self) -> usize {
+        self.inner.concurrency()
+    }
+
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        self.inner.size()
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: vortex_buffer::Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        self.bytes_read
+            .fetch_add(u64::try_from(length).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.inner.read_at(offset, length, alignment)
+    }
+}
+
+/// A scan for one key reads only the chunks that hold the key. Before the scan pruned the whole
+/// file once, every split registered its projection reads, and the merge rule of object storage
+/// joined them into reads of most of the file.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn pruned_scan_reads_only_the_chunks_of_the_key() -> VortexResult<()> {
+    let (footer, buf) = sorted_key_file().await?;
+    let file_size = buf.len() as u64;
+    let reader = ObjectStorageReadAt {
+        inner: buf,
+        bytes_read: Arc::default(),
+    };
+    // Pass the footer so that the counted reads are the reads of the scan.
+    let file = SESSION
+        .open_options()
+        .with_footer(footer)
+        .open_read(reader.clone())
+        .await?;
+
+    // Key 7 has the rows 7,000..8,000, in the chunks 6,144..7,168 and 7,168..8,192.
+    let actual = scan_sorted_key_file(&file, eq(get_item("key", root()), lit(7_i64)), |scan| {
+        scan.with_projection(bind_scan_expr(&file, select(["val", "noise"], root())))
+    })
+    .await?;
+    assert_eq!(actual, (7_000..8_000).collect::<Vec<_>>());
+
+    // With the pruning, the scan reads 24 % of the file. Without it, the scan reads 94 %.
+    let bytes_read = reader.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_read * 3 < file_size,
+        "read {bytes_read} bytes of a file of {file_size} bytes"
     );
     Ok(())
 }

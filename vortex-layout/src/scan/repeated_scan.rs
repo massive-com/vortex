@@ -46,6 +46,7 @@ use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanRecorder;
 use crate::scan::metrics::ScanUsage;
+use crate::scan::prune::PrunedRows;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
@@ -61,6 +62,8 @@ pub struct RepeatedScan<A> {
     projection: BoundExpression,
     filter: Option<BoundExpression>,
     ordered: bool,
+    /// Whether to yield splits last-to-first, with the rows of each split reversed.
+    reversed: bool,
     /// Optionally read a subset of the rows in the file.
     row_range: Option<Range<u64>>,
     /// The selection mask to apply to the selected row range.
@@ -158,6 +161,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         projection: BoundExpression,
         filter: Option<BoundExpression>,
         ordered: bool,
+        reversed: bool,
         row_range: Option<Range<u64>>,
         selection: Selection,
         splits: Splits,
@@ -174,6 +178,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             projection,
             filter,
             ordered,
+            reversed,
             row_range,
             selection,
             splits,
@@ -195,12 +200,24 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 .map(|filter| Arc::new(FilterExpr::new(filter))),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
+            reversed: self.reversed,
             session: self.session.clone(),
             recorder: ScanRecorder::new(self.usage.clone(), self.metrics.clone()),
         })
     }
 
+    /// The row ranges of the splits within `row_range`, in the order the scan emits them.
     fn split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
+        let mut ranges = self.file_order_split_ranges(row_range);
+        if self.reversed {
+            ranges.reverse();
+        }
+        ranges
+    }
+
+    /// The rows that the scan reads: the intersection of the scan's row range, `row_range`, and
+    /// the bounds of the selection. Returns `None` if nothing restricts the rows.
+    fn scan_row_range(&self, row_range: Option<Range<u64>>) -> Option<Range<u64>> {
         let selection_range: Option<Range<u64>> = match &self.selection {
             Selection::IncludeByIndex(buf) if !buf.is_empty() => {
                 Some(buf[0]..buf[buf.len() - 1] + 1)
@@ -211,7 +228,11 @@ impl<A: 'static + Send> RepeatedScan<A> {
             _ => None,
         };
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
-        let row_range = intersect_ranges(row_range.as_ref(), selection_range);
+        intersect_ranges(row_range.as_ref(), selection_range)
+    }
+
+    fn file_order_split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
+        let row_range = self.scan_row_range(row_range);
 
         match &self.splits {
             Splits::Natural(vec) => {
@@ -263,6 +284,30 @@ impl<A: 'static + Send> RepeatedScan<A> {
             .filter_map(|range| selected_mask(&self.selection, &range))
     }
 
+    /// Prunes the rows of the scan with the filter once, before the scan builds its split tasks.
+    ///
+    /// Pass the result and the same `row_range` to
+    /// [`execute_stream_pruned`](Self::execute_stream_pruned). Returns `None` if the scan has no
+    /// filter or no rows.
+    ///
+    /// The pruning uses the current value of each dynamic expression in the filter. A dynamic
+    /// expression only narrows its result over time, so the pruned rows stay valid. The split
+    /// tasks prune again if a dynamic expression changes.
+    pub async fn prune(&self, row_range: Option<Range<u64>>) -> VortexResult<Option<PrunedRows>> {
+        let Some(filter) = self.filter.as_ref() else {
+            return Ok(None);
+        };
+        let row_range = self
+            .scan_row_range(row_range)
+            .unwrap_or_else(|| 0..self.layout_reader.row_count());
+        if row_range.is_empty() {
+            return Ok(None);
+        }
+        PrunedRows::evaluate(self.layout_reader.as_ref(), row_range, filter)
+            .await
+            .map(Some)
+    }
+
     /// Execute the scan over `row_range` as a stream of the mapped split arrays.
     ///
     /// The stream ends after yielding its first error.
@@ -270,25 +315,57 @@ impl<A: 'static + Send> RepeatedScan<A> {
         &self,
         row_range: Option<Range<u64>>,
     ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
+        self.execute_stream_pruned(row_range, None)
+    }
+
+    /// Execute the scan over `row_range`, without the splits that `pruned` excludes.
+    ///
+    /// `pruned` comes from [`prune`](Self::prune) with the same `row_range`. A split without rows
+    /// that can match the filter gets no task, so its reads are never registered.
+    pub fn execute_stream_pruned(
+        &self,
+        row_range: Option<Range<u64>>,
+        pruned: Option<&PrunedRows>,
+    ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
         self.check_row_range(row_range.as_ref())?;
         let concurrency = self.concurrency.splits_in_flight();
         let handle = self.session.handle();
-        let ordered = self.ordered;
+        let ordered = self.ordered || self.reversed;
+        let reversed = self.reversed;
         let limit = self.limit.as_ref().map(ScanLimit::budget);
         if limit.as_ref().is_some_and(RowLimit::is_exhausted) {
             return Ok(stream::empty().boxed());
         }
         let ctx = self.task_context();
-        let mut ranges = self.split_ranges(row_range).into_iter();
+        let ranges = self.split_ranges(row_range);
+        if !ranges
+            .iter()
+            .any(|range| selected_mask(&self.selection, range).is_some())
+        {
+            return Ok(stream::empty().boxed());
+        }
+        if can_prune_file(&ctx)? {
+            return Ok(stream::empty().boxed());
+        }
+        let mut ranges = ranges
+            .into_iter()
+            .filter(|range| {
+                let may_match = pruned.is_none_or(|pruned| pruned.may_match(range));
+                // Count a pruned split as its task would have, had the scan built one.
+                if !may_match && selected_mask(&self.selection, range).is_some() {
+                    ctx.count::<true>(ScanRecorder::attempt_split);
+                    ctx.count::<true>(ScanRecorder::prune_split);
+                }
+                may_match
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
         let first_mask = ranges
             .by_ref()
             .find_map(|range| selected_mask(&self.selection, &range));
         let Some(first_mask) = first_mask else {
             return Ok(stream::empty().boxed());
         };
-        if can_prune_file(&ctx)? {
-            return Ok(stream::empty().boxed());
-        }
 
         let map_fn = &self.map_fn;
 
@@ -347,6 +424,11 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 {
                     let row_mask = match &limit {
                         Some(limit) if limit.is_exhausted() => break,
+                        // A reversed split emits its rows last-to-first, so it keeps its last rows.
+                        Some(limit) if reversed => RowMask::new(
+                            row_mask.row_range().start,
+                            limit.limit_last(row_mask.mask().clone()),
+                        ),
                         Some(limit) => RowMask::new(
                             row_mask.row_range().start,
                             limit.limit(row_mask.mask().clone()),

@@ -67,6 +67,10 @@ pub struct ScanBuilder<A> {
     filter: Option<BoundExpression>,
     /// Whether the scan needs to return splits in the order they appear in the file.
     ordered: bool,
+    /// Whether to yield splits in reverse file order, with the rows of each split also reversed.
+    ///
+    /// Implies ordered output.
+    reversed: bool,
     /// Optionally read a subset of the rows in the file.
     row_range: Option<Range<u64>>,
     /// The selection mask to apply to the selected row range.
@@ -102,6 +106,7 @@ impl ScanBuilder<ArrayRef> {
             projection,
             filter: None,
             ordered: true,
+            reversed: false,
             row_range: None,
             selection: Default::default(),
             split_by: SplitBy::default(),
@@ -170,6 +175,21 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Configure whether output chunks must be yielded in file order.
     pub fn with_ordered(mut self, ordered: bool) -> Self {
         self.ordered = ordered;
+        self
+    }
+
+    /// Returns whether output chunks are yielded in reverse file order.
+    pub fn reversed(&self) -> bool {
+        self.reversed
+    }
+
+    /// Reverse the scan order: splits are yielded last-to-first, and the rows within each split
+    /// are also reversed. This produces a globally reversed row sequence without reading the whole
+    /// file first.
+    ///
+    /// Reversed scans always produce ordered output, and a limit keeps the last matching rows.
+    pub fn with_reversed(mut self, reversed: bool) -> Self {
+        self.reversed = reversed;
         self
     }
 
@@ -345,6 +365,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             projection: self.projection,
             filter: self.filter,
             ordered: self.ordered,
+            reversed: self.reversed,
             row_range: self.row_range,
             selection: self.selection,
             split_by: self.split_by,
@@ -419,6 +440,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             bound_projection,
             bound_filter,
             self.ordered,
+            self.reversed,
             self.row_range,
             self.selection,
             splits,
@@ -494,7 +516,19 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     // task: poll_next must only wait for and poll an already-constructed stream.
                     // This also keeps construction errors on the Preparing -> Error path rather
                     // than running construction on the caller's executor.
-                    let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
+                    let task = if builder.filter.is_some() {
+                        // Prune the whole scan once, so that the splits without rows that can
+                        // match get no task and register no reads.
+                        let cpu = handle.clone();
+                        handle.spawn(async move {
+                            let scan = cpu.spawn_cpu(move || builder.prepare()).await?;
+                            let pruned = scan.prune(None).await?;
+                            cpu.spawn_cpu(move || scan.execute_stream_pruned(None, pruned.as_ref()))
+                                .await
+                        })
+                    } else {
+                        handle.spawn_cpu(move || builder.prepare()?.execute_stream(None))
+                    };
                     self.state = LazyScanState::Preparing(task);
                 }
                 LazyScanState::Preparing(task) => match ready!(Pin::new(task).poll(cx)) {
@@ -544,6 +578,7 @@ mod test {
     use std::task::Poll;
     use std::time::Duration;
 
+    use futures::FutureExt;
     use futures::Stream;
     use futures::StreamExt;
     use futures::task::noop_waker_ref;
@@ -589,6 +624,7 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::RowRangesFuture;
     use crate::RowSplits;
     use crate::SplitRange;
     use crate::scan::limit::RowLimit;
@@ -1066,6 +1102,45 @@ mod test {
         Ok(())
     }
 
+    /// A reversed scan emits the splits last-to-first with their rows reversed. A limit keeps the
+    /// last rows in file order, with or without a filter.
+    #[rstest]
+    #[case::unlimited(false, keep_all, None, &[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])]
+    #[case::limit(false, keep_all, Some(6), &[11, 10, 9, 8, 7, 6])]
+    #[case::limit_within_split(false, keep_all, Some(2), &[11, 10])]
+    #[case::filtered(true, keep_odd, None, &[11, 9, 7, 5, 3, 1])]
+    #[case::filtered_limit(true, keep_odd, Some(3), &[11, 9, 7])]
+    #[case::filtered_limit_across_splits(true, keep_odd, Some(4), &[11, 9, 7, 5])]
+    fn reversed_scan_yields_rows_last_to_first(
+        #[case] with_filter: bool,
+        #[case] keep_row: fn(u64) -> bool,
+        #[case] limit: Option<u64>,
+        #[case] expected: &[i32],
+    ) -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let reader = Arc::new(
+            TestLayoutReader::new(12)
+                .with_split_size(4)
+                .with_keep_row(keep_row),
+        );
+        let mut builder = ScanBuilder::new(
+            session,
+            Arc::<TestLayoutReader>::clone(&reader) as Arc<dyn LayoutReader>,
+        )
+        .with_reversed(true)
+        .with_some_limit(limit);
+        if with_filter {
+            builder = builder.with_filter(root().bind(reader.dtype())?);
+        }
+
+        let values = collect_scan_values(runtime.block_on_stream(builder.into_stream()?))?;
+        drain_runtime(&runtime);
+
+        assert_eq!(values.as_slice(), expected);
+        Ok(())
+    }
+
     /// `map` applies to every emitted split, including the trimmed output of a filtered limit.
     #[rstest]
     #[case::unlimited(None, 8)]
@@ -1441,6 +1516,277 @@ mod test {
             assert!(sparse_err.to_string().contains("must be greater than zero"));
         }
 
+        Ok(())
+    }
+
+    /// A reader of the values `0..row_count` as `i64`, with a split every `split_len` rows.
+    ///
+    /// Pruning and the filter keep only the rows in `kept`. The reader records the row ranges of
+    /// its pruning calls (row ranges of the whole scan and masks of the split tasks) and of its
+    /// projection calls.
+    #[derive(Debug)]
+    struct PruningLayoutReader {
+        name: Arc<str>,
+        dtype: DType,
+        row_count: u64,
+        split_len: u64,
+        kept: Vec<Range<u64>>,
+        pruning_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+        projection_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl PruningLayoutReader {
+        fn new(row_count: u64, split_len: u64, kept: Vec<Range<u64>>) -> Self {
+            Self {
+                name: Arc::from("pruning"),
+                dtype: DType::Primitive(PType::I64, Nullability::NonNullable),
+                row_count,
+                split_len,
+                kept,
+                pruning_ranges: Arc::default(),
+                projection_ranges: Arc::default(),
+            }
+        }
+
+        /// The mask of the kept rows in `row_range`.
+        fn kept_mask(&self, row_range: &Range<u64>) -> Mask {
+            let len = usize::try_from(row_range.end - row_range.start).unwrap();
+            let slices = self
+                .kept
+                .iter()
+                .filter_map(|kept| {
+                    let start = kept.start.max(row_range.start);
+                    let end = kept.end.min(row_range.end);
+                    (start < end).then(|| {
+                        (
+                            usize::try_from(start - row_range.start).unwrap(),
+                            usize::try_from(end - row_range.start).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            Mask::from_slices(len, slices)
+        }
+
+        fn sorted(ranges: &Mutex<Vec<Range<u64>>>) -> Vec<Range<u64>> {
+            let mut ranges = ranges.lock().clone();
+            ranges.sort_by_key(|r| (r.start, r.end));
+            ranges
+        }
+    }
+
+    impl LayoutReader for PruningLayoutReader {
+        fn name(&self) -> &Arc<str> {
+            &self.name
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn row_count(&self) -> u64 {
+            self.row_count
+        }
+
+        fn register_splits(
+            &self,
+            _field_mask: &[FieldMask],
+            split_range: &SplitRange,
+            splits: &mut RowSplits,
+        ) -> VortexResult<()> {
+            let range = split_range.root_row_range();
+            for row in (range.start + 1)..=range.end {
+                if row % self.split_len == 0 || row == range.end {
+                    splits.push(row);
+                }
+            }
+            Ok(())
+        }
+
+        fn pruning_row_ranges(
+            &self,
+            row_range: &Range<u64>,
+            _expr: &BoundExpression,
+        ) -> VortexResult<RowRangesFuture> {
+            self.pruning_ranges.lock().push(row_range.clone());
+            let ranges = self
+                .kept
+                .iter()
+                .map(|kept| kept.start.max(row_range.start)..kept.end.min(row_range.end))
+                .filter(|kept| kept.start < kept.end)
+                .collect();
+            Ok(futures::future::ready(Ok(ranges)).boxed())
+        }
+
+        fn pruning_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            _expr: &BoundExpression,
+            mask: Mask,
+        ) -> VortexResult<MaskFuture> {
+            self.pruning_ranges.lock().push(row_range.clone());
+            Ok(MaskFuture::ready(&mask & &self.kept_mask(row_range)))
+        }
+
+        fn filter_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            _expr: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<MaskFuture> {
+            let kept = self.kept_mask(row_range);
+            Ok(MaskFuture::new(kept.len(), async move {
+                Ok(&mask.await? & &kept)
+            }))
+        }
+
+        fn projection_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            _expr: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<ArrayFuture> {
+            self.projection_ranges.lock().push(row_range.clone());
+            let start = i64::try_from(row_range.start)
+                .map_err(|_| vortex_err!("row_range.start must fit in i64"))?;
+            Ok(Box::pin(async move {
+                let mask = mask.await?;
+                let values = (0..mask.len())
+                    .filter(|&idx| mask.value(idx))
+                    .map(|idx| start + i64::try_from(idx).unwrap_or(i64::MAX));
+                Ok(PrimitiveArray::from_iter(values).into_array())
+            }))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Runs `builder` to the end and returns the values of all chunks in stream order.
+    fn scan_values(
+        configure: impl FnOnce(
+            ScanBuilder<vortex_array::ArrayRef>,
+        ) -> ScanBuilder<vortex_array::ArrayRef>,
+        reader: Arc<PruningLayoutReader>,
+        with_filter: bool,
+    ) -> VortexResult<Vec<i64>> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+
+        let mut builder = ScanBuilder::new(session, reader as Arc<dyn LayoutReader>);
+        if with_filter {
+            let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+            builder = builder.with_filter(eq(root(), lit(0_i64)).bind(&dtype)?);
+        }
+        let stream = configure(builder).into_stream()?;
+
+        let mut values = Vec::new();
+        for chunk in runtime.block_on_stream(stream) {
+            let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+            values.extend(prim.into_buffer::<i64>().iter().copied());
+        }
+        Ok(values)
+    }
+
+    #[test]
+    fn pruned_splits_get_no_tasks() -> VortexResult<()> {
+        let reader = Arc::new(PruningLayoutReader::new(40, 10, vec![12..15, 31..33]));
+
+        let values = scan_values(|b| b, Arc::clone(&reader), true)?;
+
+        assert_eq!(values, [12, 13, 14, 31, 32]);
+        // The scan prunes rows 0..40 once. Only the two splits with kept rows get a task, which
+        // prunes again and projects.
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.pruning_ranges),
+            [0..40, 10..20, 30..40]
+        );
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.projection_ranges),
+            [10..20, 30..40]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fully_pruned_scan_builds_no_tasks() -> VortexResult<()> {
+        let reader = Arc::new(PruningLayoutReader::new(40, 10, vec![]));
+
+        let values = scan_values(|b| b, Arc::clone(&reader), true)?;
+
+        assert!(values.is_empty());
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.pruning_ranges),
+            vec![Range { start: 0, end: 40 }]
+        );
+        assert!(reader.projection_ranges.lock().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_uses_the_scan_row_range() -> VortexResult<()> {
+        let reader = Arc::new(PruningLayoutReader::new(40, 10, vec![12..18, 31..33]));
+
+        let values = scan_values(|b| b.with_row_range(15..35), Arc::clone(&reader), true)?;
+
+        assert_eq!(values, [15, 16, 17, 31, 32]);
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.pruning_ranges),
+            [15..20, 15..35, 30..35]
+        );
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.projection_ranges),
+            [15..20, 30..35]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_keeps_the_limit_in_scan_order() -> VortexResult<()> {
+        let kept = vec![2..4, 12..15, 31..33];
+
+        let forward = scan_values(
+            |b| b.with_limit(4),
+            Arc::new(PruningLayoutReader::new(40, 10, kept.clone())),
+            true,
+        )?;
+        let reversed = scan_values(
+            |b| b.with_reversed(true).with_limit(4),
+            Arc::new(PruningLayoutReader::new(40, 10, kept.clone())),
+            true,
+        )?;
+        let unordered = scan_values(
+            |b| b.with_ordered(false),
+            Arc::new(PruningLayoutReader::new(40, 10, kept)),
+            true,
+        )?;
+
+        assert_eq!(forward, [2, 3, 12, 13]);
+        assert_eq!(reversed, [32, 31, 14, 13]);
+        let mut unordered = unordered;
+        unordered.sort_unstable();
+        assert_eq!(unordered, [2, 3, 12, 13, 14, 31, 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_without_filter_does_not_prune() -> VortexResult<()> {
+        let reader = Arc::new(PruningLayoutReader::new(
+            40,
+            10,
+            vec![Range { start: 12, end: 15 }],
+        ));
+
+        let values = scan_values(|b| b, Arc::clone(&reader), false)?;
+
+        assert_eq!(values, (0..40).collect::<Vec<i64>>());
+        assert!(reader.pruning_ranges.lock().is_empty());
+        assert_eq!(
+            PruningLayoutReader::sorted(&reader.projection_ranges),
+            [0..10, 10..20, 20..30, 30..40]
+        );
         Ok(())
     }
 }

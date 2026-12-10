@@ -49,6 +49,7 @@ use crate::BoundaryMode;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
+use crate::RowRangesFuture;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::analysis::make_bound_free_field_annotator;
@@ -57,6 +58,7 @@ use crate::layouts::partitioned::PartitionedEval;
 use crate::layouts::struct_::StructLayout;
 use crate::layouts::struct_::pruning::unmask_pruning_filter;
 use crate::segments::SegmentSource;
+use crate::unpruned_row_ranges;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Item {
@@ -618,6 +620,22 @@ impl LayoutReader for StructReader {
         splits.push(end);
 
         Ok(())
+    }
+
+    fn pruning_row_ranges(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<RowRangesFuture> {
+        match &*self.partition_expr(expr, PartitionMode::Pruning)? {
+            Partitioned::Single(name, partition) => self
+                .field_reader(name)?
+                .pruning_row_ranges(row_range, partition)
+                .map_err(|err| {
+                    err.with_context(format!("While pruning row ranges with partition {name}"))
+                }),
+            Partitioned::Multi(_) => Ok(unpruned_row_ranges(row_range)),
+        }
     }
 
     fn pruning_evaluation(

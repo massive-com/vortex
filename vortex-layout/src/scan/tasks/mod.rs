@@ -52,11 +52,12 @@ fn split_exec_inner<const TRACK_COUNTERS: bool>(
         ctx.reader
             .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
     let session = ctx.session.clone();
+    let reversed = ctx.reversed;
     Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
         if filter_mask.await?.all_false() {
             return Ok(None);
         }
-        projection.await?.optimize_ctx(&session).map(Some)
+        finish_split(projection.await?, reversed, &session).map(Some)
     }))
 }
 
@@ -73,10 +74,21 @@ fn split_projection<const TRACK_COUNTERS: bool>(
         ctx.reader
             .projection_evaluation(row_range, &ctx.projection, MaskFuture::ready(mask))?;
     let session = ctx.session.clone();
+    let reversed = ctx.reversed;
     Ok(attempted::<TRACK_COUNTERS>(
         ctx,
-        projection.map(move |array| array?.optimize_ctx(&session).map(Some)),
+        projection.map(move |array| finish_split(array?, reversed, &session).map(Some)),
     ))
+}
+
+/// Reverse the projected rows of a split if the scan is reversed, then optimize them.
+fn finish_split(
+    array: ArrayRef,
+    reversed: bool,
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
+    let array = if reversed { array.reverse()? } else { array };
+    array.optimize_ctx(session)
 }
 
 /// With recording enabled, this future counts the split when its task first runs.
@@ -219,6 +231,8 @@ pub(crate) struct TaskContext {
     pub reader: LayoutReaderRef,
     /// The projection expression to apply to gather the scanned rows.
     pub projection: BoundExpression,
+    /// Whether to reverse the rows of each split.
+    pub reversed: bool,
     /// The session the projected arrays are optimized with before the scan returns them.
     pub(crate) session: VortexSession,
     /// Records the events of this execution, or `None` when the scan has no usage sink.
