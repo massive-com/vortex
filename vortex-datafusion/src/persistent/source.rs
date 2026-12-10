@@ -42,6 +42,7 @@ use object_store::ObjectStore;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::metrics::ScanMetrics;
+use vortex::layout::segments::SegmentCacheBuilder;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::DefaultMetricsRegistry;
 use vortex::metrics::MetricsRegistry;
@@ -231,8 +232,12 @@ pub struct VortexSource {
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
     scan_metrics: ScanMetrics,
     file_metadata_cache: Option<Arc<FileMetadataCache>>,
+    /// Builder used to construct a file-scoped segment cache for each opened file.
+    segment_cache_builder: Option<Arc<dyn SegmentCacheBuilder>>,
     /// Options controlling scan planning and execution behavior.
     options: VortexTableOptions,
+    /// Whether the underlying Vortex scan should yield rows in reverse file order.
+    reversed: bool,
 }
 
 /// Per-store file caches shared across partitions and executions of a [`VortexSource`].
@@ -308,9 +313,40 @@ impl VortexSource {
             vx_metrics_registry,
             scan_metrics,
             file_metadata_cache: None,
+            segment_cache_builder: None,
             ordered: false,
             options: VortexTableOptions::default(),
+            reversed: false,
         }
+    }
+
+    /// Sets a [`SegmentCacheBuilder`] to reuse segment bytes across scans of the same files.
+    ///
+    /// Without a builder every query re-reads zone map and data segments from object storage.
+    /// The builder is invoked once per opened file with that file's
+    /// [`FileIdentity`](vortex::layout::segments::FileIdentity); the returned per-file
+    /// [`SegmentCache`](vortex::layout::segments::SegmentCache) is wired into the file open
+    /// path. Use
+    /// [`NamespacedMokaSegmentCacheBuilder`](vortex::layout::segments::NamespacedMokaSegmentCacheBuilder)
+    /// for cross-query reuse with a global memory budget, optionally wrapped in
+    /// [`InstrumentedSegmentCacheBuilder`](vortex::layout::segments::InstrumentedSegmentCacheBuilder)
+    /// for hit/miss metrics.
+    pub fn with_segment_cache_builder(mut self, builder: Arc<dyn SegmentCacheBuilder>) -> Self {
+        self.segment_cache_builder = Some(builder);
+        self
+    }
+
+    /// Whether the scan will yield rows in reverse file order.
+    pub fn reversed(&self) -> bool {
+        self.reversed
+    }
+
+    /// Configure the scan to yield rows in reverse file order.
+    ///
+    /// Only the V1 scan can reverse, so a reversed scan uses it even if `scan_v2` is set.
+    pub fn with_reversed(mut self, reversed: bool) -> Self {
+        self.reversed = reversed;
+        self
     }
 
     /// Enables or disables Vortex-native projection evaluation.
@@ -539,9 +575,11 @@ impl VortexSource {
             has_output_ordering: !base_config.output_ordering.is_empty() || self.ordered,
             expression_converter: Arc::clone(&self.expression_converter),
             file_metadata_cache: self.file_metadata_cache.clone(),
+            segment_cache_builder: self.segment_cache_builder.clone(),
             projection_pushdown: self.options.projection_pushdown,
             scan_concurrency: self.options.scan_concurrency,
             scan_v2: self.options.scan_v2,
+            reversed: self.reversed,
             chunk_budget: self.chunk_budget.clone(),
         };
 
@@ -595,6 +633,16 @@ impl FileSource for VortexSource {
         VORTEX_FILE_EXTENSION
     }
 
+    /// Push down the requested ordering, reading the files in reverse when the request is the
+    /// strict reverse of one of the source's declared output orderings.
+    ///
+    /// The reversal is exact at the Vortex layer: `ScanBuilder::with_reversed` flips the split
+    /// order of each file *and* reverses the rows within each split, and
+    /// `FileScanConfig::rebuild_with_source` reverses the order of the file groups, so the whole
+    /// stream is reversed. DataFusion's `rebuild_with_source` treats reversed file groups as
+    /// inexact, however: it clears the original `output_ordering` and keeps the `SortExec`, which
+    /// then only caps the stream at the limit and merges the splits. Returning `Inexact` matches
+    /// that contract.
     fn try_pushdown_sort(
         &self,
         order: &[PhysicalSortExpr],
@@ -613,7 +661,24 @@ impl FileSource for VortexSource {
             });
         }
 
-        Ok(SortOrderPushdownResult::Unsupported)
+        let Some(requested) = LexOrdering::new(order.iter().cloned()) else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+
+        // Reading in reverse satisfies the request only if reversing some declared ordering
+        // yields a prefix that matches the request.
+        let can_reverse = eq_properties
+            .oeq_class()
+            .iter()
+            .any(|candidate| candidate.is_reverse(&requested));
+        if !can_reverse {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+
+        let reversed = self.clone().with_reversed(!self.reversed);
+        Ok(SortOrderPushdownResult::Inexact {
+            inner: Arc::new(reversed) as Arc<dyn FileSource>,
+        })
     }
 
     fn fmt_extra(&self, t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
@@ -622,12 +687,18 @@ impl FileSource for VortexSource {
                 if let Some(predicate) = &self.vortex_predicate {
                     write!(f, ", predicate: {predicate}")?;
                 }
+                if self.reversed {
+                    write!(f, ", reversed: true")?;
+                }
             }
             // Use TreeRender style key=value formatting to display the predicate
             DisplayFormatType::TreeRender => {
                 if let Some(predicate) = &self.vortex_predicate {
                     writeln!(f, "predicate={}", fmt_sql(predicate.as_ref()))?;
                 };
+                if self.reversed {
+                    writeln!(f, "reversed=true")?;
+                }
             }
         }
         Ok(())

@@ -1880,6 +1880,15 @@ async fn test_cast_int_to_string() -> anyhow::Result<()> {
     let actual = ScalarValue::try_from_array(batches[0].column(0).as_ref(), 0)?;
     assert_eq!(actual, ScalarValue::Int64(Some(1)));
 
+    // Vortex cannot cast an integer to a string, so the filter must stay in DataFusion.
+    let batches = ctx
+        .session
+        .sql(r#"select id from 'example.vortex' where cast(id as string) like '%1'"#)
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
     // This fails as it pushes string cast to the scan
     let batches = ctx
         .session
