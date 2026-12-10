@@ -17,10 +17,11 @@ use vortex_io::VortexReadAt;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::segments::InstrumentedSegmentCache;
 use vortex_layout::segments::NoOpSegmentCache;
-use vortex_layout::segments::SegmentCache;
+use vortex_layout::segments::SegmentCacheScope;
 use vortex_layout::segments::SegmentCacheSourceAdapter;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
+use vortex_layout::segments::SharedSegmentCache;
 use vortex_layout::session::LayoutSessionExt;
 use vortex_metrics::DefaultMetricsRegistry;
 use vortex_metrics::Label;
@@ -57,7 +58,9 @@ pub struct VortexOpenOptions {
     /// The session to use for opening the file.
     session: VortexSession,
     /// Cache to use for file segments.
-    segment_cache: Option<Arc<dyn SegmentCache>>,
+    segment_cache: Option<SharedSegmentCache>,
+    /// Which segments may enter the segment cache.
+    segment_cache_scope: SegmentCacheScope,
     /// The number of bytes to read when parsing the footer.
     initial_read_size: usize,
     /// An optional, externally provided, file size.
@@ -85,6 +88,7 @@ pub trait OpenOptionsSessionExt:
         VortexOpenOptions {
             session: self.session(),
             segment_cache: None,
+            segment_cache_scope: SegmentCacheScope::All,
             initial_read_size: INITIAL_READ_SIZE,
             file_size: None,
             dtype: None,
@@ -132,8 +136,28 @@ impl VortexOpenOptions {
     ///
     /// The cache is checked before the underlying file segment source. Segments covered by the
     /// initial footer read are also inserted into an internal first-read cache.
-    pub fn with_segment_cache(mut self, segment_cache: Arc<dyn SegmentCache>) -> Self {
+    /// The supplied cache must be **scoped to a single file**: [`SegmentId`] is a
+    /// file-local index, so reusing one cache across multiple files will alias entries
+    /// from different files onto the same key. For cross-file sharing pass a per-file view such
+    /// as [`MokaSegmentCache::for_file`](vortex_layout::segments::MokaSegmentCache::for_file), or
+    /// the per-file cache that a [`SegmentCacheBuilder`] (e.g.
+    /// [`NamespacedMokaSegmentCacheBuilder`](vortex_layout::segments::NamespacedMokaSegmentCacheBuilder))
+    /// returns.
+    ///
+    /// [`SegmentCache`]: vortex_layout::segments::SegmentCache
+    /// [`SegmentId`]: vortex_layout::segments::SegmentId
+    /// [`SegmentCacheBuilder`]: vortex_layout::segments::SegmentCacheBuilder
+    pub fn with_segment_cache(mut self, segment_cache: SharedSegmentCache) -> Self {
         self.segment_cache = Some(segment_cache);
+        self
+    }
+
+    /// Configure which segments may enter the segment cache.
+    ///
+    /// With [`SegmentCacheScope::ZoneMaps`], only zone-map segments use the cache. Data segments
+    /// are read from the file every time.
+    pub fn with_segment_cache_scope(mut self, scope: SegmentCacheScope) -> Self {
+        self.segment_cache_scope = scope;
         self
     }
 
@@ -314,9 +338,14 @@ impl VortexOpenOptions {
         // later open given this footer finds them there, instead of reading them again. Keep them
         // in the initial map too: the cache can evict them, or not admit them at all, and the
         // buffers are shared, not copied.
+        let cacheable = self
+            .segment_cache_scope
+            .cacheable_segments(footer.layout().as_ref())?;
         if self.segment_cache.is_some() {
             for (id, buffer) in &initial_segments {
-                segment_cache.put(*id, buffer.clone()).await?;
+                if cacheable.as_ref().is_none_or(|c| c.contains(id)) {
+                    segment_cache.put(*id, buffer.clone()).await?;
+                }
             }
         }
 
@@ -340,10 +369,10 @@ impl VortexOpenOptions {
         ));
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
-        let segment_source: Arc<dyn SegmentSource> = Arc::new(SegmentCacheSourceAdapter::new(
-            segment_cache,
-            segment_source,
-        ));
+        let segment_source: Arc<dyn SegmentSource> = Arc::new(
+            SegmentCacheSourceAdapter::new(segment_cache, segment_source)
+                .with_cacheable_segments(cacheable),
+        );
 
         let metadata = if self.include_metadata {
             resolve_metadata(&footer, Arc::clone(&segment_source)).await?
