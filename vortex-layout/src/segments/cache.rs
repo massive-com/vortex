@@ -233,8 +233,8 @@ impl SegmentCacheSourceAdapter {
 
     /// Restrict the cache to `cacheable` segments. Other segments go to the source directly:
     /// they are not looked up, not stored, and not counted in cache metrics.
-    pub fn with_cacheable_segments(mut self, cacheable: Option<HashSet<SegmentId>>) -> Self {
-        self.cacheable = cacheable.map(Arc::new);
+    pub fn with_cacheable_segments(mut self, cacheable: Option<Arc<HashSet<SegmentId>>>) -> Self {
+        self.cacheable = cacheable;
         self
     }
 }
@@ -522,7 +522,7 @@ mod tests {
             Arc::<MokaSegmentCache>::clone(&cache),
             Arc::new(IdSource),
         )
-        .with_cacheable_segments(Some(HashSet::from_iter([segment(1)])));
+        .with_cacheable_segments(Some(Arc::new(HashSet::from_iter([segment(1)]))));
 
         adapter.request(segment(1)).await?;
         adapter.request(segment(2)).await?;
