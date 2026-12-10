@@ -61,6 +61,9 @@ use vortex::layout::scan::metrics::ScanMetrics;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::partition_row_range;
+use vortex::layout::segments::FileIdentity;
+use vortex::layout::segments::FileVersion;
+use vortex::layout::segments::SegmentCacheBuilder;
 use vortex::layout::segments::SegmentSource;
 use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
@@ -153,10 +156,14 @@ pub(crate) struct VortexOpener {
 
     pub expression_converter: Arc<dyn ExpressionConverter>,
     pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
+    pub segment_cache_builder: Option<Arc<dyn SegmentCacheBuilder>>,
     /// Whether to enable expression pushdown into the underlying Vortex scan.
     pub projection_pushdown: bool,
     pub scan_concurrency: Option<usize>,
     pub scan_v2: bool,
+    /// Whether the scan should yield rows in reverse file order. Only the V1 scan can reverse,
+    /// so a reversed scan always uses it.
+    pub reversed: bool,
     /// The chunks in flight that the V2 scans of all partitions share, unless `scan_concurrency`
     /// bounds each file's scan instead.
     pub chunk_budget: ChunkBudget,
@@ -300,7 +307,9 @@ impl FileOpener for VortexOpener {
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
         let chunk_budget = self.chunk_budget.clone();
-        let scan_v2 = self.scan_v2;
+        let reversed = self.reversed;
+        let scan_v2 = self.scan_v2 && !reversed;
+        let segment_cache_builder = self.segment_cache_builder.clone();
         let file_pruning_cache = (scan_v2 && self.table_schema.table_partition_cols().is_empty())
             .then(|| Arc::clone(&self.file_pruning_cache));
 
@@ -375,6 +384,13 @@ impl FileOpener for VortexOpener {
 
             if let Some(footer) = cached_footer {
                 open_opts = open_opts.with_footer(footer);
+            }
+
+            if let Some(builder) = segment_cache_builder {
+                let identity = file_identity(&file.object_meta);
+                open_opts = open_opts
+                    .with_segment_cache(builder.cache_for(&identity))
+                    .with_segment_cache_scope(builder.scope());
             }
 
             let vxf = open_opts
@@ -610,6 +626,7 @@ impl FileOpener for VortexOpener {
                 let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
 
                 let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
+                    .with_reversed(reversed)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter);
                 if let Some(vortex_plan) = file.extensions.get::<VortexAccessPlan>() {
@@ -829,6 +846,18 @@ fn shared_scan_cache(scan_caches: &FileCache<WeakScanCache>, meta: &ObjectMeta) 
 
 /// Returns the live segment source matching `meta`, or registers `fresh` as that source. Streams
 /// hold a strong reference until they end, so the source expires once no stream references it.
+/// Build a [`FileIdentity`] from object store metadata, preferring the etag and falling
+/// back to `(size, last_modified)` when no etag is available.
+fn file_identity(meta: &ObjectMeta) -> FileIdentity {
+    let path = Arc::from(meta.location.as_ref());
+    let version = if let Some(etag) = meta.e_tag.as_deref() {
+        FileVersion::Etag(Arc::from(etag))
+    } else {
+        FileVersion::SizeMtime(meta.size, meta.last_modified.timestamp())
+    };
+    FileIdentity { path, version }
+}
+
 fn shared_segment_source(
     segment_sources: &FileCache<Weak<dyn SegmentSource>>,
     meta: &ObjectMeta,
@@ -949,6 +978,9 @@ mod tests {
     use arrow_schema::Fields;
     use arrow_schema::Metadata;
     use arrow_schema::SchemaRef;
+    use datafusion::arrow::array::Decimal32Array;
+    use datafusion::arrow::array::Decimal64Array;
+    use datafusion::arrow::array::Decimal128Array;
     use datafusion::arrow::array::DictionaryArray;
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::array::RecordBatch;
@@ -1300,7 +1332,59 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         }
+    }
+
+    /// A Vortex decimal has no storage width. The scan must return the decimal type of the table
+    /// schema, also with projection pushdown.
+    #[tokio::test]
+    async fn test_open_returns_table_decimal_widths() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "decimals/file.vortex";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d32", DataType::Decimal32(9, 2), true),
+            Field::new("d64", DataType::Decimal64(18, 6), true),
+            Field::new("d128", DataType::Decimal128(18, 6), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    Decimal32Array::from(vec![Some(125), None, Some(-7)])
+                        .with_precision_and_scale(9, 2)?,
+                ),
+                Arc::new(
+                    Decimal64Array::from(vec![Some(1_500_000), Some(250), None])
+                        .with_precision_and_scale(18, 6)?,
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![None, Some(3), Some(4_000_000)])
+                        .with_precision_and_scale(18, 6)?,
+                ),
+            ],
+        )?;
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let table_schema = TableSchema::from(Arc::clone(&schema));
+
+        for projection_pushdown in [false, true] {
+            let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
+            opener.projection = ProjectionExprs::from_indices(&[0, 1, 2], &schema);
+            opener.projection_pushdown = projection_pushdown;
+
+            let file = PartitionedFile::new(file_path.to_string(), data_size);
+            let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+
+            assert_eq!(
+                batches,
+                vec![batch.clone()],
+                "projection_pushdown={projection_pushdown}"
+            );
+        }
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -1766,6 +1850,8 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1863,6 +1949,8 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         };
 
         let stream = opener.open(file)?.await?;
@@ -2051,6 +2139,8 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -2121,6 +2211,8 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         }
     }
 
@@ -2342,6 +2434,8 @@ mod tests {
             projection_pushdown: false,
             scan_concurrency: None,
             scan_v2: false,
+            segment_cache_builder: None,
+            reversed: false,
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);
