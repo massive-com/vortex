@@ -23,7 +23,8 @@ env:
 
 jobs:
   check-java-publish-build:
-    if: github.event.pull_request.draft != true
+    # Publish validation needs the upstream self-hosted runners; skip on forks.
+    if: github.repository == 'vortex-data/vortex' && github.event.pull_request.draft != true
     timeout-minutes: 30
     strategy:
       fail-fast: false

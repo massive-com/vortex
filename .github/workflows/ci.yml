@@ -634,10 +634,13 @@ jobs:
 
       # Schemas live under `<crate>/flatbuffers/` but resolve includes against those dirs
       # collectively, so flatten each revision into one tree for flatc to compare.
-      - name: "Collect flatbuffer schemas from this revision and from develop"
+      # Compare against the base branch: a fork's develop can lag the schemas it builds on.
+      - name: "Collect flatbuffer schemas from this revision and from the base branch"
         if: "!cancelled()"
+        env:
+          BASE_REF: ${{ github.base_ref || 'develop' }}
         run: |
-          git fetch origin develop --depth 1
+          git fetch origin "$BASE_REF" --depth 1
           collect() {
             git ls-tree -r --name-only "$1" \
               | grep -E '(^|/)flatbuffers/.*\.fbs$' \
@@ -648,7 +651,7 @@ jobs:
                 done
           }
           collect HEAD "$RUNNER_TEMP/fbs.head"
-          collect origin/develop "$RUNNER_TEMP/fbs.develop"
+          collect "origin/$BASE_REF" "$RUNNER_TEMP/fbs.develop"
       - name: "Verify flatbuffer back-compat"
         if: "!cancelled()"
         working-directory: ${{ runner.temp }}
