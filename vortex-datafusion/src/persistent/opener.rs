@@ -844,8 +844,6 @@ fn shared_scan_cache(scan_caches: &FileCache<WeakScanCache>, meta: &ObjectMeta) 
     .unwrap_or_else(|e| match e {})
 }
 
-/// Returns the live segment source matching `meta`, or registers `fresh` as that source. Streams
-/// hold a strong reference until they end, so the source expires once no stream references it.
 /// Build a [`FileIdentity`] from object store metadata, preferring the etag and falling
 /// back to `(size, last_modified)` when no etag is available.
 fn file_identity(meta: &ObjectMeta) -> FileIdentity {
@@ -858,6 +856,8 @@ fn file_identity(meta: &ObjectMeta) -> FileIdentity {
     FileIdentity { path, version }
 }
 
+/// Returns the live segment source matching `meta`, or registers `fresh` as that source. Streams
+/// hold a strong reference until they end, so the source expires once no stream references it.
 fn shared_segment_source(
     segment_sources: &FileCache<Weak<dyn SegmentSource>>,
     meta: &ObjectMeta,

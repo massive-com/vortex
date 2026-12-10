@@ -235,7 +235,8 @@ jobs:
   bench-codspeed-python:
     name: "Benchmark with Codspeed (Python)"
     needs: [changes]
-    if: needs.changes.outputs.run-codspeed == 'true'
+    # CodSpeed uploads without a token only for public repositories; skip on forks.
+    if: github.repository == 'vortex-data/vortex' && needs.changes.outputs.run-codspeed == 'true'
     timeout-minutes: 45
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'

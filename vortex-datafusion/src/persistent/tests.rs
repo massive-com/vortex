@@ -1901,6 +1901,13 @@ async fn reverse_pushdown_then_filter() -> anyhow::Result<()> {
 #[tokio::test]
 async fn order_by_desc_limit_returns_largest_rows() -> anyhow::Result<()> {
     let ctx = TestSessionContext::default();
+    // With 4 or fewer partitions, DataFusion puts several of the 5 files into one file group, and
+    // the plan has no reverse scan. Set the partitions, so the plan does not depend on the CPU count.
+    ctx.session
+        .sql("SET datafusion.execution.target_partitions = 8")
+        .await?
+        .collect()
+        .await?;
 
     ctx.session
         .sql(
