@@ -18,6 +18,9 @@ ignore = [
     # quick-xml is a transitive dependency that we cannot upgrade ourselves
     "RUSTSEC-2026-0195",
     "RUSTSEC-2026-0194",
+    # chrono is unmaintained. It is a transitive dependency (arrow, object_store, datafusion)
+    # and no maintained replacement exists yet.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

@@ -128,6 +128,8 @@ jobs:
 
   bench-codspeed:
     needs: [plan-codspeed]
+    # CodSpeed requires an upstream account/token; skip on forks.
+    if: github.repository == 'vortex-data/vortex'
     strategy:
       matrix:
         # Fixed slots, so that each one can be a required check. The plan fills as many as it
