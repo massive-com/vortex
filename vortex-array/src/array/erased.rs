@@ -42,6 +42,7 @@ use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::DictArray;
 use crate::arrays::FilterArray;
+use crate::arrays::ReversedArray;
 use crate::arrays::SliceArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::bool::bool_bounds;
@@ -299,6 +300,13 @@ impl ArrayRef {
     /// Wraps the array in a [`DictArray`] such that it is logically taken by the given indices.
     pub fn take(&self, indices: ArrayRef) -> VortexResult<ArrayRef> {
         Ok(DictArray::try_new(indices, self.clone())?.into_array())
+    }
+
+    /// Wraps the array in a [`ReversedArray`] such that it is logically yielded in reverse element
+    /// order. The optimizer may later eliminate the wrapper, for example for
+    /// `Reversed(Reversed(x))` or `Reversed(Dict(...))`.
+    pub fn reverse(&self) -> VortexResult<ArrayRef> {
+        Ok(ReversedArray::try_new(self.clone())?.into_array())
     }
 
     /// Execute the array to extract a scalar at the given index.

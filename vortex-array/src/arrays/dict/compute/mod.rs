@@ -6,6 +6,7 @@ mod compare;
 mod fill_null;
 mod filter;
 mod mask;
+mod reverse;
 pub(crate) mod rules;
 pub(crate) mod select;
 mod slice;

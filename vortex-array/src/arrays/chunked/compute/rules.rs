@@ -13,11 +13,13 @@ use crate::arrays::ChunkedArray;
 use crate::arrays::Constant;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
+use crate::arrays::Reversed;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
+use crate::arrays::reversed::ReverseReduceAdaptor;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::optimizer::kernels::ArrayKernelsExt;
@@ -96,6 +98,11 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
         FillNull,
         Chunked,
         const { &FillNullReduceAdaptor(Chunked) },
+    );
+    kernels.register_reduce_parent_rule(
+        Reversed,
+        Chunked,
+        const { &ReverseReduceAdaptor(Chunked) },
     );
 }
 

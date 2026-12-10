@@ -108,6 +108,10 @@ pub mod repeated;
 pub use repeated::Repeated;
 pub use repeated::RepeatedArray;
 
+pub mod reversed;
+pub use reversed::Reversed;
+pub use reversed::ReversedArray;
+
 pub mod runend;
 pub use runend::RunEnd;
 pub use runend::RunEndArray;
@@ -165,6 +169,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     patched::initialize(session);
     primitive::initialize(session);
     repeated::initialize(session);
+    reversed::initialize(session);
     runend::initialize(session);
     scalar_fn::initialize(session);
     slice::initialize(session);
@@ -201,6 +206,7 @@ fn register_executes(session: &VortexSession) {
     kernels.register_execute(PiecewiseSequence);
     kernels.register_execute(Primitive);
     kernels.register_execute(Repeated);
+    kernels.register_execute(Reversed);
     kernels.register_execute(RunEnd);
     kernels.register_execute(Slice);
     kernels.register_execute(Struct);

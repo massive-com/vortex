@@ -17,6 +17,7 @@ use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
 use crate::arrays::Filter;
+use crate::arrays::Reversed;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::Slice;
@@ -26,6 +27,7 @@ use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::dict::compute::select::has_fallible_scalar_fn;
 use crate::arrays::dict::compute::slice::slice_constant_code;
 use crate::arrays::filter::FilterReduceAdaptor;
+use crate::arrays::reversed::ReverseReduceAdaptor;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::slice::SliceReduceAdaptor;
@@ -85,6 +87,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
         Dict,
         const { &DictionaryScalarFnCodesPullUpRule },
     );
+    kernels.register_reduce_parent_rule(Reversed, Dict, const { &ReverseReduceAdaptor(Dict) });
     kernels.register_reduce_parent_rule(Slice, Dict, const { &SliceReduceAdaptor(Dict) });
 }
 
