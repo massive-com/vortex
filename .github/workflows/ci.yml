@@ -634,8 +634,7 @@ jobs:
 
       # Schemas live under `<crate>/flatbuffers/` but resolve includes against those dirs
       # collectively, so flatten each revision into one tree for flatc to compare.
-      # Compare with the base branch of the pull request. A fork branch such as branch-56 follows
-      # a Vortex release, not develop.
+      # Compare against the base branch: a fork's develop can lag the schemas it builds on.
       - name: "Collect flatbuffer schemas from this revision and from the base branch"
         if: "!cancelled()"
         env:

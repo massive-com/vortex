@@ -1728,9 +1728,22 @@ async fn plan_tree(ctx: &TestSessionContext, sql: &str) -> anyhow::Result<String
         .to_string())
 }
 
+/// A session with more partitions than the reverse tests write files, so every file gets its own
+/// group. With several files in one group, DataFusion reads the files in the requested order and
+/// keeps the scan as it is, so the plan would depend on the machine's core count.
+async fn reverse_test_context() -> anyhow::Result<TestSessionContext> {
+    let ctx = TestSessionContext::default();
+    ctx.session
+        .sql("SET datafusion.execution.target_partitions = 8")
+        .await?
+        .collect()
+        .await?;
+    Ok(ctx)
+}
+
 #[tokio::test]
 async fn reverse_pushdown_swaps_file_order() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
+    let ctx = reverse_test_context().await?;
 
     ctx.session
         .sql(
@@ -1900,14 +1913,7 @@ async fn reverse_pushdown_then_filter() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn order_by_desc_limit_returns_largest_rows() -> anyhow::Result<()> {
-    let ctx = TestSessionContext::default();
-    // With 4 or fewer partitions, DataFusion puts several of the 5 files into one file group, and
-    // the plan has no reverse scan. Set the partitions, so the plan does not depend on the CPU count.
-    ctx.session
-        .sql("SET datafusion.execution.target_partitions = 8")
-        .await?
-        .collect()
-        .await?;
+    let ctx = reverse_test_context().await?;
 
     ctx.session
         .sql(
