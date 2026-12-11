@@ -3053,6 +3053,84 @@ impl ArrowExportVTable for DecliningExporter {
     }
 }
 
+/// A function that Vortex does not know. It returns a struct with the field `a`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OpaqueStructFunc {
+    signature: datafusion_expr::Signature,
+}
+
+impl OpaqueStructFunc {
+    fn new() -> Self {
+        Self {
+            signature: datafusion_expr::Signature::exact(
+                vec![DataType::Int32],
+                datafusion_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion_expr::ScalarUDFImpl for OpaqueStructFunc {
+    fn name(&self) -> &str {
+        "opaque_struct"
+    }
+
+    fn signature(&self) -> &datafusion_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Struct(
+            vec![Field::new("a", DataType::Int32, true)].into(),
+        ))
+    }
+
+    fn invoke_with_args(
+        &self,
+        _args: datafusion_expr::ScalarFunctionArgs,
+    ) -> DFResult<datafusion_expr::ColumnarValue> {
+        Err(exec_datafusion_err!(
+            "opaque_struct is not evaluated in this test"
+        ))
+    }
+}
+
+/// A field access converts only if its source converts. A field access into the struct that an
+/// unknown function returns stays in DataFusion, as does a filter on it.
+#[test]
+fn test_get_field_on_unknown_function_stays_in_datafusion() -> anyhow::Result<()> {
+    let struct_type = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("meta", struct_type.clone(), true),
+    ]);
+    let id = Arc::new(df_expr::Column::new("id", 0)) as Arc<dyn PhysicalExpr>;
+    let meta = Arc::new(df_expr::Column::new("meta", 1)) as Arc<dyn PhysicalExpr>;
+    let opaque = Arc::new(ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(OpaqueStructFunc::new())),
+        vec![id],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?) as Arc<dyn PhysicalExpr>;
+    let cast_meta = Arc::new(df_expr::CastExpr::new(Arc::clone(&meta), struct_type, None))
+        as Arc<dyn PhysicalExpr>;
+    let greater_than_two = |field: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
+        Arc::new(df_expr::BinaryExpr::new(
+            field,
+            DFOperator::Gt,
+            Arc::new(df_expr::Literal::new(ScalarValue::Int32(Some(2)))),
+        ))
+    };
+
+    for source in [meta, cast_meta] {
+        let filter = greater_than_two(get_field_expr(source, &["a"], &schema)?);
+        assert!(converts(&filter, &schema)?, "{filter}");
+    }
+    let filter = greater_than_two(get_field_expr(opaque, &["a"], &schema)?);
+    assert!(!converts(&filter, &schema)?, "{filter}");
+    Ok(())
+}
+
 #[rstest]
 #[case::column("point", &["x"])]
 #[case::nested("outer", &["point", "x"])]
