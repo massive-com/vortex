@@ -41,7 +41,7 @@ polars = ["polars>=1.31.0"]
 pandas = ["pandas>=2.2.0"]
 numpy = ["numpy>=1.26.0"]
 duckdb = ["duckdb>=1.1.2"]
-ray = ["ray>=2.48"]
+ray = ["ray>=2.57.0"]
 
 [project.urls]
 Documentation = "https://docs.vortex.dev"
@@ -81,7 +81,7 @@ dev = [
     "pyarrow-stubs>=17.16",
     "pytest-benchmark>=5.1.0",
     "pytest-xdist>=3.5.0",
-    "ray>=2.48",
+    "ray>=2.57.0",
     # forced transitive bumps
     "protobuf>=6.33.5",
 ]
