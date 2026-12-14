@@ -338,9 +338,7 @@ impl VortexOpenOptions {
         // later open given this footer finds them there, instead of reading them again. Keep them
         // in the initial map too: the cache can evict them, or not admit them at all, and the
         // buffers are shared, not copied.
-        let cacheable = self
-            .segment_cache_scope
-            .cacheable_segments(footer.layout().as_ref())?;
+        let cacheable = footer.cacheable_segments(self.segment_cache_scope)?;
         if self.segment_cache.is_some() {
             for (id, buffer) in &initial_segments {
                 if cacheable.as_ref().is_none_or(|c| c.contains(id)) {
