@@ -146,23 +146,23 @@ crossbeam-channel = "0.5.16"
 crossterm = "0.29"
 custom-labels = "0.4.4"
 dashmap = "6.2.1"
-datafusion = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e", default-features = false, features = [
+datafusion = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1", default-features = false, features = [
     "sql",
 ] }
-datafusion-catalog = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-common-runtime = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-datasource = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e", default-features = false }
-datafusion-execution = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-functions = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-functions-nested = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-expr-adapter = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-expr-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-plan = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-pruning = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-sqllogictest = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
+datafusion-catalog = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-common-runtime = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-datasource = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1", default-features = false }
+datafusion-execution = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-functions = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-functions-nested = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-expr-adapter = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-expr-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-plan = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-pruning = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-sqllogictest = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
 divan = { package = "codspeed-divan-compat", version = "6.0.0" }
 enum-iterator = "2.0.0"
 env_logger = "0.11"
