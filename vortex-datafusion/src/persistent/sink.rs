@@ -37,6 +37,7 @@ use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
+use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 use vortex_arrow::ArrowSessionExt;
 
@@ -45,6 +46,7 @@ pub struct VortexSink {
     config: FileSinkConfig,
     schema: SchemaRef,
     session: VortexSession,
+    write_strategy: Option<Arc<dyn LayoutStrategy>>,
     metrics: ExecutionPlanMetricsSet,
     rows_written: Count,
     bytes_written: Count,
@@ -65,10 +67,22 @@ impl VortexSink {
             config,
             schema,
             session,
+            write_strategy: None,
             metrics,
             rows_written,
             bytes_written,
         }
+    }
+
+    /// Writes each file with `strategy` instead of the default strategy of the session.
+    pub fn with_write_strategy(mut self, strategy: Arc<dyn LayoutStrategy>) -> Self {
+        self.write_strategy = Some(strategy);
+        self
+    }
+
+    /// Returns the layout strategy used to write files, if one is set.
+    pub fn write_strategy(&self) -> Option<&Arc<dyn LayoutStrategy>> {
+        self.write_strategy.as_ref()
     }
 }
 
@@ -153,6 +167,7 @@ impl FileSink for VortexSink {
         // 1. We can probably be better at signaling how much memory we're consuming (potentially when reading too), see ParquetSink::spawn_writer_tasks_and_join.
         while let Some((file, rx)) = file_stream_rx.recv().await {
             let session = self.session.clone();
+            let write_strategy = self.write_strategy.clone();
             let object_store = Arc::clone(&object_store);
 
             // We need to spawn work because there's a dependency between the different files. If one file has too many batches buffered,
@@ -165,7 +180,10 @@ impl FileSink for VortexSink {
                     .await
                     .map_err(|e| exec_datafusion_err!("Failed to create ObjectStoreWrite: {e}"))?;
 
-                let write_options = session.write_options();
+                let mut write_options = session.write_options();
+                if let Some(strategy) = write_strategy {
+                    write_options = write_options.with_strategy(strategy);
+                }
                 let backpressure = write_options.backpressure();
 
                 let file_size = Arc::clone(&file.size);
@@ -293,7 +311,11 @@ mod tests {
     use object_store::ObjectStoreExt;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::dtype::FieldPath;
+    use vortex::file::OpenOptionsSessionExt;
     use vortex::file::VORTEX_FILE_EXTENSION;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex::layout::LayoutChildType;
     use vortex::session::VortexSession;
 
     use super::*;
@@ -590,6 +612,85 @@ mod tests {
             files.len()
         );
 
+        Ok(())
+    }
+
+    /// Copies 100,000 rows of the columns `a` and `b` to `/columns.vortex` through `factory` and
+    /// returns the number of data segments of `a` and of `b`.
+    async fn copy_and_count_column_segments(
+        factory: VortexFormatFactory,
+    ) -> anyhow::Result<(usize, usize)> {
+        let ctx = TestSessionContext::new_with_factory(Arc::new(factory));
+        ctx.session
+            .sql(
+                "COPY (SELECT value AS a, value * 2 AS b FROM generate_series(1, 100000)) \
+                 TO 'file:///columns.vortex' STORED AS VORTEX",
+            )
+            .await?
+            .collect()
+            .await?;
+
+        let buffer = ctx
+            .store
+            .get(&"columns.vortex".into())
+            .await?
+            .bytes()
+            .await?;
+        let file = VortexSession::default()
+            .open_options()
+            .open_buffer(buffer)?;
+        assert_eq!(file.row_count(), 100_000);
+
+        let (mut a, mut b) = (0, 0);
+        file.footer().layout().visit_layouts(|visited| {
+            let path = visited.path();
+            if path
+                .iter()
+                .any(|child| matches!(child, LayoutChildType::Auxiliary(_)))
+            {
+                return Ok(());
+            }
+            let column = path.iter().find_map(|child| match child {
+                LayoutChildType::Field(name) => Some(name.to_string()),
+                _ => None,
+            });
+            match column.as_deref() {
+                Some("a") => a += visited.segment_ids().len(),
+                Some("b") => b += visited.segment_ids().len(),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok((a, b))
+    }
+
+    #[tokio::test]
+    async fn test_write_strategy_applies_per_column() -> anyhow::Result<()> {
+        let (default_a, default_b) =
+            copy_and_count_column_segments(VortexFormatFactory::new()).await?;
+
+        // Column `a` gets blocks of 1,024 rows that are not joined. Column `b` keeps the default.
+        let session = VortexSession::default();
+        let small_blocks = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(1024)
+            .with_data_block_target_bytes(None)
+            .build();
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_field_writer(FieldPath::from_name("a"), small_blocks)
+            .build();
+        let (a, b) = copy_and_count_column_segments(
+            VortexFormatFactory::new_with_session(session).with_write_strategy(strategy),
+        )
+        .await?;
+
+        // 100,000 rows in blocks of 1,024 rows give 98 data blocks. The default joins row blocks
+        // up to 1 MiB, so each 800 KB column stays in one data block.
+        assert!(a >= 98, "column a: {a} data segments");
+        assert_eq!(b, default_b, "column b must keep the default layout");
+        assert!(
+            default_a < 98,
+            "default column a: {default_a} data segments"
+        );
         Ok(())
     }
 
