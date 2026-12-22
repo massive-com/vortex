@@ -63,6 +63,7 @@ use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::LayoutStrategy;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue as VortexScalarValue;
 use vortex::session::VortexSession;
@@ -132,6 +133,7 @@ pub struct VortexFormat {
     session: VortexSession,
     opts: VortexTableOptions,
     expression_converter: Option<Arc<dyn ExpressionConverter>>,
+    write_strategy: Option<Arc<dyn LayoutStrategy>>,
 }
 
 impl Debug for VortexFormat {
@@ -142,6 +144,7 @@ impl Debug for VortexFormat {
                 "has_expression_converter",
                 &self.expression_converter.is_some(),
             )
+            .field("has_write_strategy", &self.write_strategy.is_some())
             .finish()
     }
 }
@@ -295,6 +298,7 @@ pub struct VortexFormatFactory {
     session: VortexSession,
     options: Option<VortexTableOptions>,
     expression_converter: Option<Arc<dyn ExpressionConverter>>,
+    write_strategy: Option<Arc<dyn LayoutStrategy>>,
 }
 
 impl Debug for VortexFormatFactory {
@@ -306,6 +310,7 @@ impl Debug for VortexFormatFactory {
                 "has_expression_converter",
                 &self.expression_converter.is_some(),
             )
+            .field("has_write_strategy", &self.write_strategy.is_some())
             .finish()
     }
 }
@@ -332,6 +337,7 @@ impl VortexFormatFactory {
             session: VortexSession::default(),
             options: None,
             expression_converter: None,
+            write_strategy: None,
         }
     }
 
@@ -345,6 +351,7 @@ impl VortexFormatFactory {
             session,
             options: None,
             expression_converter: None,
+            write_strategy: None,
         }
     }
 
@@ -360,6 +367,7 @@ impl VortexFormatFactory {
             session,
             options: Some(options),
             expression_converter: None,
+            write_strategy: None,
         }
     }
 
@@ -393,6 +401,15 @@ impl VortexFormatFactory {
         expression_converter: Arc<dyn ExpressionConverter>,
     ) -> Self {
         self.expression_converter = Some(expression_converter);
+        self
+    }
+
+    /// Sets the layout strategy that formats created by this factory use to write files.
+    ///
+    /// Without it, the writer uses the default strategy of the session. A custom strategy can
+    /// set, for example, a different compressor or block size for single columns.
+    pub fn with_write_strategy(mut self, write_strategy: Arc<dyn LayoutStrategy>) -> Self {
+        self.write_strategy = Some(write_strategy);
         self
     }
 }
@@ -436,6 +453,9 @@ impl FileFormatFactory for VortexFormatFactory {
         if let Some(expression_converter) = &self.expression_converter {
             format = format.with_expression_converter(Arc::clone(expression_converter));
         }
+        if let Some(write_strategy) = &self.write_strategy {
+            format = format.with_write_strategy(Arc::clone(write_strategy));
+        }
         Ok(Arc::new(format))
     }
 
@@ -443,6 +463,9 @@ impl FileFormatFactory for VortexFormatFactory {
         let mut format = VortexFormat::new(self.session.clone());
         if let Some(expression_converter) = &self.expression_converter {
             format = format.with_expression_converter(Arc::clone(expression_converter));
+        }
+        if let Some(write_strategy) = &self.write_strategy {
+            format = format.with_write_strategy(Arc::clone(write_strategy));
         }
         Arc::new(format)
     }
@@ -465,6 +488,7 @@ impl VortexFormat {
             session,
             opts,
             expression_converter: None,
+            write_strategy: None,
         }
     }
 
@@ -481,6 +505,18 @@ impl VortexFormat {
     ) -> Self {
         self.expression_converter = Some(expression_converter);
         self
+    }
+
+    /// Sets the layout strategy used to write files. Without it, the writer uses the default
+    /// strategy of the session.
+    pub fn with_write_strategy(mut self, write_strategy: Arc<dyn LayoutStrategy>) -> Self {
+        self.write_strategy = Some(write_strategy);
+        self
+    }
+
+    /// Returns the layout strategy used to write files, if one is set.
+    pub fn write_strategy(&self) -> Option<&Arc<dyn LayoutStrategy>> {
+        self.write_strategy.as_ref()
     }
 }
 
@@ -768,7 +804,11 @@ impl FileFormat for VortexFormat {
         }
 
         let schema = Arc::clone(conf.output_schema());
-        let sink = Arc::new(VortexSink::new(conf, schema, self.session.clone()));
+        let mut sink = VortexSink::new(conf, schema, self.session.clone());
+        if let Some(write_strategy) = &self.write_strategy {
+            sink = sink.with_write_strategy(Arc::clone(write_strategy));
+        }
+        let sink = Arc::new(sink);
 
         Ok(Arc::new(DataSinkExec::new(input, sink, order_requirements)) as _)
     }
